@@ -134,10 +134,10 @@ change, and less than one if nothing has changed. Without assumptions, following
 Ecto's query planner takes minutes the first time.
 
 All public functions of Phoenix, LiveView, Plug, Ecto with its adapters, Oban, Req and the libraries
-they use have been analysed without assumptions: 27 applications with about 7,600 functions. Most
-take seconds, the ones calling Ecto's or Finch's internals up to four minutes. A third of the
-functions are `:dynamic`, mainly because of telemetry handlers, adapters chosen at run time, native
-code and macro helpers.
+they use have been analysed without assumptions: 27 applications with about 6,200 functions. Most
+take seconds, the ones calling Ecto's or Finch's internals up to five minutes. 31% of the functions
+are `:dynamic`, mainly because of telemetry handlers, adapters chosen at run time, native code and
+macro helpers.
 
 ## Development
 
