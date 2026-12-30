@@ -362,6 +362,69 @@ defmodule IneffectiveTest do
       assert :dynamic in effects("def run, do: (m = :ets.first(:a); (&m.go/1).(1))")
     end
 
+    test "tells tagged tuples apart" do
+      code = """
+      def run(x) do
+        case go(x) do
+          {:ok, fun} -> fun
+          {:error, fun} -> fun.()
+        end
+      end
+
+      defp go(1), do: {:ok, fn -> IO.puts(1) end}
+      defp go(_), do: {:error, fn -> self() end}
+      """
+
+      assert effects(code, "", {:run, 1}) == [:process]
+
+      assert effects(String.replace(code, "{:error, fun}", "{_, fun}"), "", {:run, 1}) ==
+               [:io, :process]
+    end
+
+    test "considers custom collections in values too complex to be tracked" do
+      others = """
+      defmodule Lines do
+        defstruct [:path]
+
+        defimpl Enumerable do
+          def reduce(%{path: path}, acc, fun), do: Enumerable.reduce([File.read!(path)], acc, fun)
+          def count(_), do: {:error, __MODULE__}
+          def member?(_, _), do: {:error, __MODULE__}
+          def slice(_), do: {:error, __MODULE__}
+        end
+      end
+      """
+
+      nested = String.duplicate("[", 12) <> "%Lines{}" <> String.duplicate("]", 12)
+
+      code =
+        "def run, do: go(#{nested})\ndefp go([x]), do: go(x)\ndefp go(x), do: Enum.to_list(x)"
+
+      assert :fs in effects(code, others)
+    end
+
+    test "to a module that went through a value too complex to be tracked" do
+      nested = String.duplicate("[", 12) <> "Loud" <> String.duplicate("]", 12)
+      code = "def run, do: go(#{nested})\ndefp go([x]), do: go(x)\ndefp go(x), do: x.go(1)"
+      assert effects(code, @loud) == [:io]
+
+      nested = String.replace(nested, "Loud", ":ets")
+
+      code =
+        "def run, do: go(#{nested})\ndefp go([x]), do: go(x)\ndefp go(x), do: x.lookup(:a, 1)"
+
+      assert effects(code) == [:state]
+    end
+
+    test "to a known function with unknown arguments does not call these" do
+      code = "def run, do: go(fn x -> {x, 1} end)\ndefp go(f), do: f.(:ets.first(:a))"
+      assert effects(code) == [:state]
+    end
+
+    test "to a function that does not exist fails" do
+      assert effects("def run, do: go(:file)\ndefp go(m), do: m.missing()") == []
+    end
+
     test "to a missing module is :dynamic" do
       assert effects("def run, do: Missing.go()") == [:dynamic]
       assert effects("def run, do: :missing.go()") == [:dynamic]

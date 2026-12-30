@@ -216,6 +216,8 @@ defmodule Ineffective.Trusted do
     {:elixir_compiler, [:code, :dynamic], :all},
     {:elixir_dispatch, [:code, :dynamic], :all},
     {:elixir_expand, [:code, :dynamic], :all},
+    {:elixir_module, [:state], ~w(compiler_modules data_tables is_open mode)a},
+    {:elixir_module, [:random, :state], ~w(next_counter)a},
     {:elixir_module, [:code, :dynamic], :all},
     {Module.ParallelChecker, [:code, :dynamic], :all},
     {Kernel.ParallelCompiler, [:code, :dynamic], :all},
@@ -229,7 +231,7 @@ defmodule Ineffective.Trusted do
     {Code, [:code, :dynamic],
      ~w(compile_file compile_quoted compile_string eval_file eval_quoted eval_quoted_with_env
         eval_string load_file require_file)a},
-    {Config.Reader, [:code, :dynamic, :fs], :all},
+    {Config.Reader, [:code, :dynamic, :fs], ~w(eval! read! read_imports!)a},
     {Macro, [:code, :dynamic],
      ~w(expand expand_literal expand_literals expand_once struct! struct_info!)a},
     {:gen, [:process, :message], :all},
@@ -469,6 +471,9 @@ defmodule Ineffective.Trusted do
 
   @doc "All effect labels."
   def labels, do: @labels
+
+  @doc "Whether a protocol is implemented by collections."
+  def collection?(protocol), do: protocol in [Enumerable, Collectable]
 
   @doc "Streams which do not have effects of their own when they are used."
   def eager_streams, do: @eager_streams

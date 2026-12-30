@@ -35,6 +35,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
   @recursive true
   @manifest "compile.ineffective"
   @manifest_version 1
+  @cache "compile.ineffective.libraries"
 
   @impl true
   def run(_args) do
@@ -57,10 +58,10 @@ defmodule Mix.Tasks.Compile.Ineffective do
   end
 
   @impl true
-  def manifests, do: [manifest_path()]
+  def manifests, do: [manifest_path(@manifest), manifest_path(@cache)]
 
   @impl true
-  def clean, do: File.rm(manifest_path())
+  def clean, do: Enum.each(manifests(), &File.rm/1)
 
   @doc false
   def project_modules do
@@ -70,7 +71,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
 
   defp check(config) do
     project_modules()
-    |> Ineffective.check(config[:rules], assume: config[:assume])
+    |> Ineffective.check(config[:rules], assume: config[:assume], cache: manifest_path(@cache))
     |> Enum.map(&diagnostic/1)
   end
 
@@ -111,10 +112,10 @@ defmodule Mix.Tasks.Compile.Ineffective do
     Mix.shell().error([:red, "error: ", :reset, message, location])
   end
 
-  defp manifest_path, do: Path.join(Mix.Project.manifest_path(), @manifest)
+  defp manifest_path(name), do: Path.join(Mix.Project.manifest_path(), name)
 
   defp read_manifest do
-    with {:ok, binary} <- File.read(manifest_path()) do
+    with {:ok, binary} <- File.read(manifest_path(@manifest)) do
       try do
         :erlang.binary_to_term(binary)
       rescue
@@ -125,6 +126,6 @@ defmodule Mix.Tasks.Compile.Ineffective do
 
   defp write_manifest(content) do
     File.mkdir_p!(Mix.Project.manifest_path())
-    File.write!(manifest_path(), :erlang.term_to_binary(content))
+    File.write!(manifest_path(@manifest), :erlang.term_to_binary(content))
   end
 end

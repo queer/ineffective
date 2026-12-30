@@ -82,7 +82,7 @@ defmodule Ineffective.Primitive do
   # `module.function` without parentheses is deprecated for modules in variables. It is supported
   # if the module is known, but not reported as unknown otherwise: any access to a field would be.
   def call(state, {:elixir_erl_pass, :no_parens_remote, 2}, [module, name]) do
-    modules = Map.filter(module, &(match?({{:atom, _}, []}, &1) and module?(state, &1)))
+    modules = Map.filter(module, &(match?({{:atom, _}, _}, &1) and module?(state, &1)))
     {effects, value, state} = Call.run(state, :apply_mfa, [modules, name, Value.items([])])
     {effects, Value.tuple([Value.atom(:ok), value]), state}
   end
@@ -104,7 +104,7 @@ defmodule Ineffective.Primitive do
   defp unknown_struct(state, value),
     do: Call.run(state, {:remote, :__struct__}, [Map.reject(value, &match?({:map, _}, &1))])
 
-  defp module?(state, {{:atom, atom}, []}), do: Beam.exists?(state.beam, atom)
+  defp module?(state, {{:atom, atom}, _}), do: Beam.exists?(state.beam, atom)
 
   defp failure(state, id, labels), do: {Call.labels(labels, id), Value.none(), state}
 
@@ -157,7 +157,7 @@ defmodule Ineffective.Primitive do
 
   defp pure(:erlang, :setelement, [_index, tuple, new]) do
     Enum.reduce(tuple, Value.none(), fn
-      {{:tuple, _}, elements}, acc ->
+      {{:tuple, _, _}, elements}, acc ->
         elements |> Enum.map(&Value.join(&1, new)) |> Value.tuple() |> Value.join(acc)
 
       {key, payload}, acc ->
@@ -167,7 +167,7 @@ defmodule Ineffective.Primitive do
 
   defp pure(:erlang, :tuple_to_list, [tuple]) do
     Enum.reduce(tuple, Value.none(), fn
-      {{:tuple, _}, elements}, acc -> Value.join(Value.items(elements), acc)
+      {{:tuple, _, _}, elements}, acc -> Value.join(Value.items(elements), acc)
       {key, payload}, acc -> Value.join(Value.list(Value.project(%{key => payload}, :any)), acc)
     end)
   end
@@ -179,7 +179,7 @@ defmodule Ineffective.Primitive do
       else: Value.opaque([:dynamic])
   end
 
-  defp pure(:erlang, :get_module_info, _args), do: Value.opaque()
+  defp pure(:erlang, :get_module_info, _args), do: Value.opaque([:dynamic])
 
   defp pure(:erlang, :map_get, [key, map]), do: get(map, key)
   defp pure(:lists, :reverse, [list, tail]), do: list |> reverse() |> append(tail)

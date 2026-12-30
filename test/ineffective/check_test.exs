@@ -26,6 +26,12 @@ defmodule Ineffective.CheckTest do
     assert violation.effect == :io
     assert violation.function == {Shop.Cart, :total, 1}
     assert violation.rule.source == "Shop.Cart"
+    # Not in `Shop.Prices`, where the effect is allowed.
+    assert violation.site == {"sample.ex", 5}
+  end
+
+  test "points to the call in the innermost function where the effect is denied" do
+    assert [violation] = check([{"Shop.*", deny: [:io]}])
     assert violation.site == {"sample.ex", 9}
   end
 

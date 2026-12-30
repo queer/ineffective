@@ -52,16 +52,24 @@ defmodule Ineffective.Core do
           site: site
         }
 
-  @doc "Lowers all functions of a Core Erlang module."
-  @spec lower(:cerl.c_module()) :: %{id => function_ir}
-  def lower(core) do
+  @doc "Lowers all functions of a Core Erlang module. `module?` tells whether an atom names one."
+  @spec lower(:cerl.c_module(), (atom -> boolean)) :: %{id => function_ir}
+  def lower(core, module?) do
     module = core |> :cerl.module_name() |> :cerl.concrete()
     {core, _} = :cerl_trees.label(core)
 
     for {var, fun} <- :cerl.module_defs(core), reduce: %{} do
       functions ->
         {name, arity} = :cerl.var_name(var)
-        scope = %{module: module, function: {name, arity}, site: {nil, 0}, letrecs: %{}}
+
+        scope = %{
+          module: module,
+          function: {name, arity},
+          site: {nil, 0},
+          letrecs: %{},
+          module?: module?
+        }
+
         lift({module, name, arity}, [], fun, scope, functions)
     end
   end
@@ -88,7 +96,9 @@ defmodule Ineffective.Core do
 
     case :cerl.type(node) do
       :literal ->
-        {{:value, Value.from_term(:cerl.concrete(node))}, acc}
+        {{:value,
+          node |> :cerl.concrete() |> Value.from_term() |> Value.mark_modules(scope.module?)},
+         acc}
 
       :var ->
         {variable(:cerl.var_name(node), scope), acc}

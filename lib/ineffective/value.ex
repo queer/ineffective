@@ -7,13 +7,14 @@ defmodule Ineffective.Value do
 
   A value is a map of *alternatives*, and the empty map is "no value" (the expression never
   returns). Each alternative has a key and a payload. Joining two values merges the payloads of
-  equal keys, so a value holds at most one tuple per size, one closure per `fn`, and so on.
+  equal keys, so a value holds at most one list, one closure per `fn`, and so on. Tuples are told
+  apart by their size and their first element if it is an atom, as in `{:ok, _}` and `{:error, _}`.
 
-      {:atom, atom}            => []
+      {:atom, atom}            => []                     or `[value]`, see `mark_modules/2`
       {:kind, kind}            => []                     any value of a primitive kind
       {:kind, :data}           => []                     anything without functions, see
                                                          `Ineffective.Call`
-      {:tuple, size}           => [value]
+      {:tuple, size, tag}      => [value]                the tag is `{:atom, atom}` or `:none`
       :list                    => {:items, [value]}      a proper list of known length
                                 | {:many, element, improper_tail}
       :map                     => {%{key => value}, other}
@@ -42,7 +43,9 @@ defmodule Ineffective.Value do
   not which functions can be reached through it. These are its capabilities:
 
       {:fun, id}      a function
+      {:module, name} a module
       {:struct, name} a struct, whose protocol implementations may be called
+      :atom           an unknown atom, which may name any module
       {:param, index} whatever can be reached through a parameter
       :dynamic        anything
 
@@ -53,13 +56,19 @@ defmodule Ineffective.Value do
   @type t :: map
   @type selector :: {:elem, non_neg_integer} | {:key, term} | :head | :tail | :any | :deep
   @type capability ::
-          {:fun, Ineffective.Core.id()} | {:struct, module} | {:param, non_neg_integer} | :dynamic
+          {:fun, Ineffective.Core.id()}
+          | {:module, module}
+          | {:struct, module}
+          | {:param, non_neg_integer}
+          | :atom
+          | :dynamic
 
   # Limits for `normalize/1`. They bound the domain, and with it inference time. Raising them
   # improves precision; no value affects soundness.
   @max_depth 5
   @max_size 80
   @max_atoms 24
+  @max_tuples 12
   @max_symbols 12
   @max_path 4
   @max_items 12
@@ -71,7 +80,20 @@ defmodule Ineffective.Value do
   def atom(atom) when is_atom(atom), do: %{{:atom, atom} => []}
   def boolean, do: %{{:atom, true} => [], {:atom, false} => []}
   def kind(kind), do: %{{:kind, kind} => []}
-  def tuple(elements), do: %{{:tuple, length(elements)} => elements}
+
+  def tuple(elements) do
+    tag =
+      case elements do
+        [first | _] when map_size(first) == 1 and not is_map_key(first, :opaque) ->
+          with {:atom, _} = atom <- hd(Map.keys(first)), do: atom, else: (_ -> :none)
+
+        _ ->
+          :none
+      end
+
+    %{{:tuple, length(elements), tag} => elements}
+  end
+
   def items(elements), do: %{list: {:items, elements}}
   def list(element), do: %{list: {:many, element, none()}}
   def map(fields, other \\ %{}), do: %{map: {fields, other}}
@@ -133,6 +155,25 @@ defmodule Ineffective.Value do
   # Other terms cannot be written as literals, except for references in OTP 28+ and later.
   def from_term(_term), do: opaque()
 
+  @doc """
+  Marks atoms which are names of modules, so that they are not forgotten by widening.
+
+  This is only needed for names such as `:ets`. Aliases can be recognized.
+  """
+  def mark_modules(value, module?) do
+    Map.new(value, fn
+      {{:atom, atom}, _} = alternative ->
+        if module?.(atom), do: {{:atom, atom}, [opaque([{:module, atom}])]}, else: alternative
+
+      {key, payload} ->
+        {payload, _} = map_payload(key, payload, nil, &{mark_modules(&1, module?), &2})
+        {key, payload}
+    end)
+  end
+
+  @doc "Whether an atom is written like `Some.Module`."
+  def alias?(atom), do: match?("Elixir." <> _, Atom.to_string(atom))
+
   ## Join
 
   def join(values), do: Enum.reduce(values, none(), &join/2)
@@ -163,6 +204,7 @@ defmodule Ineffective.Value do
   end
 
   defp join_payload(:opaque, left, right), do: MapSet.union(left, right)
+  defp join_payload({:atom, _}, left, right), do: if(left == [], do: right, else: left)
   defp join_payload(_key, left, right), do: zip_join(left, right)
 
   # The type of a struct decides which code is called, so its absence must be remembered.
@@ -202,10 +244,10 @@ defmodule Ineffective.Value do
 
   defp project_alternative({{:kind, :data}, []}, _selector), do: kind(:data)
 
-  defp project_alternative({{:tuple, _}, elements}, {:elem, index}),
+  defp project_alternative({{:tuple, _, _}, elements}, {:elem, index}),
     do: Enum.at(elements, index, none())
 
-  defp project_alternative({{:tuple, _}, elements}, :any), do: join(elements)
+  defp project_alternative({{:tuple, _, _}, elements}, :any), do: join(elements)
   defp project_alternative({:list, {:items, [head | _]}}, :head), do: head
   defp project_alternative({:list, {:items, [_ | tail]}}, :tail), do: items(tail)
   defp project_alternative({:list, {:many, element, _}}, :head), do: element
@@ -327,7 +369,7 @@ defmodule Ineffective.Value do
 
   defp alternative_capabilities({key, payload}, binders) do
     case {key, payload} do
-      {{:tuple, _}, elements} ->
+      {{:tuple, _, _}, elements} ->
         union(elements, binders)
 
       {:list, {:items, items}} ->
@@ -339,10 +381,17 @@ defmodule Ineffective.Value do
       {:map, {fields, other}} ->
         types = fields |> Map.get(:__struct__, none()) |> Map.delete({:atom, nil})
         structs = for {:atom, name} <- Map.keys(types), into: MapSet.new(), do: {:struct, name}
-        [other | Map.values(fields)] |> union(binders) |> MapSet.union(structs)
+        keys = for name <- Map.keys(fields), is_atom(name), alias?(name), do: atom(name)
+        [other | keys ++ Map.values(fields)] |> union(binders) |> MapSet.union(structs)
 
       {{:fun, id} = key, captured} ->
         MapSet.put(union(captured, Map.put_new(binders, key, &MapSet.new/0)), {:fun, id})
+
+      {{:atom, name}, marks} ->
+        if alias?(name), do: MapSet.new([{:module, name}]), else: union(marks, binders)
+
+      {{:kind, :atom}, []} ->
+        MapSet.new([:atom])
 
       {:opaque, capabilities} ->
         capabilities
@@ -485,7 +534,7 @@ defmodule Ineffective.Value do
 
   def normalize(value, depth) do
     limited = limit(value, depth, %{})
-    if depth == 1 or size(limited) <= @max_size, do: limited, else: normalize(value, depth - 1)
+    if depth == 1 or size(limited) <= @max_size, do: limited, else: normalize(limited, depth - 1)
   end
 
   defp limit(value, depth, binders) do
@@ -493,6 +542,8 @@ defmodule Ineffective.Value do
       value
       |> limit_width(&match?({{:atom, _}, _}, &1), @max_atoms, fn _ -> kind(:atom) end)
       |> limit_width(&match?({{:sym, _, _}, _}, &1), @max_symbols, &merge_symbols/1)
+      |> limit_width(&match?({{:tuple, _, _}, _}, &1), @max_tuples, &merge_tuples/1)
+      |> merge_untagged()
 
     limited =
       for {key, payload} <- value, reduce: none() do
@@ -517,10 +568,14 @@ defmodule Ineffective.Value do
 
   defp covered_by_opaque?(%{opaque: capabilities}, key, payload, binders) when key != :opaque do
     compound?(key) and
-      MapSet.subset?(alternative_capabilities({key, payload}, binders), capabilities)
+      subset?(alternative_capabilities({key, payload}, binders), capabilities)
   end
 
   defp covered_by_opaque?(_value, _key, _payload, _binders), do: false
+
+  # Sets are often equal, and comparing them is fast if they are the same term.
+  defp subset?(left, right),
+    do: left == right or (MapSet.size(left) < MapSet.size(right) and MapSet.subset?(left, right))
 
   defp compound?(key), do: key in [:list, :map] or elem(key, 0) in [:tuple, :fun]
 
@@ -528,6 +583,25 @@ defmodule Ineffective.Value do
   def merge_symbols(symbols) do
     for {{:sym, root, _path}, args} <- symbols, reduce: none() do
       result -> join(result, %{{:sym, root, [:deep]} => args})
+    end
+  end
+
+  # Tuples stay merged with those of unknown tag. Otherwise, a value could shrink when it is joined.
+  defp merge_untagged(value) do
+    case for {:tuple, size, :none} <- Map.keys(value), do: size do
+      [] ->
+        value
+
+      sizes ->
+        {tuples, rest} = Map.split_with(value, &match?({{:tuple, _, _}, _}, &1))
+        {matching, others} = Map.split_with(tuples, fn {{_, size, _}, _} -> size in sizes end)
+        rest |> Map.merge(others) |> Map.merge(merge_tuples(matching))
+    end
+  end
+
+  defp merge_tuples(tuples) do
+    for {{:tuple, size, _tag}, elements} <- tuples, reduce: none() do
+      result -> join(result, %{{:tuple, size, :none} => elements})
     end
   end
 
@@ -567,7 +641,7 @@ defmodule Ineffective.Value do
   defp flat?(_key, payload), do: payload == []
 
   defp wide?(:map, {fields, _}), do: map_size(fields) > @max_fields
-  defp wide?({:tuple, size}, _), do: size > @max_fields
+  defp wide?({:tuple, size, _}, _), do: size > @max_fields
   defp wide?(_key, _payload), do: false
 
   defp size(value) do

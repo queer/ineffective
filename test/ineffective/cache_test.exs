@@ -1,0 +1,79 @@
+defmodule Ineffective.CacheTest do
+  use Ineffective.EffectCase, async: false
+
+  @moduletag :tmp_dir
+
+  @code """
+  defmodule App do
+    def run(x), do: Enum.map([x], &String.upcase/1)
+    def show(x), do: to_string(x)
+  end
+  """
+
+  defp check(code, path, assume \\ []) do
+    modules = compile(code)
+    rules = [{"App", deny: :all}]
+    options = [modules: modules, cache: path, assume: assume]
+
+    for violation <- Ineffective.check(Keyword.keys(modules), rules, options),
+        do: {violation.function, violation.effect}
+  end
+
+  defp summaries(path) do
+    {_key, _missing, summaries} = path |> File.read!() |> :erlang.binary_to_term()
+    summaries
+  end
+
+  setup %{tmp_dir: dir} do
+    %{path: Path.join(dir, "cache")}
+  end
+
+  test "keeps what does not depend on the checked modules", %{path: path} do
+    assert check(@code, path) == []
+    summaries = summaries(path)
+    assert is_map_key(summaries, {Enum, :map, 2})
+    refute Enum.any?(Map.keys(summaries), &match?({App, _, _}, &1))
+  end
+
+  test "is only written if there is something new", %{path: path} do
+    check(@code, path)
+    File.touch!(path, 0)
+    check(@code <> "\ndefmodule Other do\nend", path)
+    assert File.stat!(path, time: :posix).mtime == 0
+  end
+
+  test "changes to the checked modules are noticed", %{path: path} do
+    check(@code, path)
+    changed = String.replace(@code, "&String.upcase/1", "&IO.puts/1")
+    assert check(changed, path) == [{{App, :run, 1}, :io}]
+  end
+
+  test "new implementations of protocols are noticed", %{path: path} do
+    assert check("defmodule App do\ndef run, do: to_string(hd(:erlang.nodes()))\nend", path) != []
+
+    code = "defmodule App do\ndef run(x), do: to_string(:maps.get(:a, x))\nend\n"
+    assert check(code, path) == []
+
+    implementation = """
+    defmodule Loud do
+      defstruct []
+      defimpl String.Chars, do: def(to_string(_), do: IO.puts(1) && "")
+    end
+    """
+
+    unknown = "defmodule App do\ndef run, do: to_string(Process.get(:a))\nend\n"
+    refute {{App, :run, 0}, :io} in check(unknown, path)
+    assert {{App, :run, 0}, :io} in check(unknown <> implementation, path)
+    refute {{App, :run, 0}, :io} in check(unknown, path)
+  end
+
+  test "changed assumptions are noticed", %{path: path} do
+    check(@code, path)
+    assert check(@code, path, [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]
+  end
+
+  test "a damaged file is ignored", %{path: path} do
+    File.write!(path, "damaged")
+    assert check(@code, path) == []
+  end
+end

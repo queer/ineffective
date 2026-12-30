@@ -62,7 +62,19 @@ defmodule Ineffective.Beam do
   defp preloaded_path, do: :filename.join(:code.lib_dir(:erts), ~c"ebin")
 
   @doc "Whether a module exists."
-  def exists?(beam, module), do: is_map_key(beam.index, module)
+  def exists?(beam, module) do
+    exists? = is_map_key(beam.index, module)
+    if not exists?, do: :ets.insert(beam.table, {{:missing, module}})
+    exists?
+  end
+
+  @doc "Modules and functions that were looked up, but do not exist."
+  @spec missing(t) :: [module | mfa]
+  def missing(beam), do: for([name] <- :ets.match(beam.table, {{:missing, :"$1"}}), do: name)
+
+  @doc "Adds to the names returned by `missing/1`."
+  def add_missing(beam, missing),
+    do: :ets.insert(beam.table, for(name <- missing, do: {{:missing, name}}))
 
   @doc "Whether a module is part of Elixir or OTP."
   def standard?(beam, module), do: module in beam.standard
@@ -70,10 +82,7 @@ defmodule Ineffective.Beam do
   @doc "Whether a module exists and has debug info."
   def readable?(beam, module) do
     memoize(beam, {:readable, module}, fn ->
-      case beam.index do
-        %{^module => file} -> read(beam, module, file)
-        %{} -> false
-      end
+      exists?(beam, module) and read(beam, module, beam.index[module])
     end)
   end
 
@@ -90,8 +99,11 @@ defmodule Ineffective.Beam do
   def exports(beam, module), do: lookup(beam, module, {:exports, module}, [])
 
   @doc "Whether a function is exported."
-  def exported?(beam, {module, _, _} = id),
-    do: readable?(beam, module) and :ets.member(beam.table, {:export, id})
+  def exported?(beam, {module, _, _} = id) do
+    exported? = readable?(beam, module) and :ets.member(beam.table, {:export, id})
+    if not exported?, do: :ets.insert(beam.table, {{:missing, id}})
+    exported?
+  end
 
   @doc "The attributes of a module in the abstract format, such as types and specs."
   def forms(beam, module), do: lookup(beam, module, {:forms, module}, [])
@@ -115,12 +127,21 @@ defmodule Ineffective.Beam do
       modules =
         for {module, file} <- beam.index,
             String.starts_with?(Atom.to_string(module), prefix),
-            {:ok, {_, attributes: attributes}} <- [:beam_lib.chunks(file, [:attributes])],
-            attributes[:__impl__][:protocol] == protocol,
+            implemented_protocol(file) == protocol,
             do: module
 
       Enum.sort(modules)
     end)
+  end
+
+  @doc "The protocol a module implements, or `nil`."
+  def implemented_protocol(beam, module), do: implemented_protocol(beam.index[module])
+
+  defp implemented_protocol(file) do
+    case :beam_lib.chunks(file, [:attributes]) do
+      {:ok, {_, attributes: attributes}} -> attributes[:__impl__][:protocol]
+      _ -> nil
+    end
   end
 
   @doc "Returns the result of a function, calling it only once per key."
@@ -151,7 +172,11 @@ defmodule Ineffective.Beam do
          {:ok, core} <- backend.debug_info(:core_v1, module, data, []),
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
       attributes = for form when elem(form, 0) == :attribute <- forms, do: form
-      functions = for {id, function} <- Core.lower(core), do: {{:function, id}, function}
+
+      functions =
+        for {id, function} <- Core.lower(core, &exists?(beam, &1)),
+            do: {{:function, id}, function}
+
       exports = for {name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}
       :ets.insert(beam.table, functions)
       :ets.insert(beam.table, exports)

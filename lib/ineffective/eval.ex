@@ -117,6 +117,10 @@ defmodule Ineffective.Eval do
             run(state, site, {:remote, name}, [Value.atom(module) | args])
         end
 
+      # `Enumerable` functions may return `{:error, __MODULE__}` to make `Enum` call this module.
+      {_, [{:atom, :reduce}]} when state.call.module == Enum ->
+        run(state, site, {:dispatch, Enumerable, :reduce}, args)
+
       {_, [{:atom, name}]} ->
         # `raise module, message` calls `module.exception(message)`.
         pure? =
@@ -228,7 +232,7 @@ defmodule Ineffective.Eval do
   defp primop(state, site, :raw_raise, [class, reason, _stacktrace]),
     do: {Value.none(), add_labels(state, site, Primitive.raised(class, reason), :reraise)}
 
-  defp primop(state, _site, :build_stacktrace, _args), do: {Value.opaque(), state}
+  defp primop(state, _site, :build_stacktrace, _args), do: {Value.opaque([:atom]), state}
 
   defp primop(state, site, :recv_peek_message, _args) do
     state = add_labels(state, site, [:message], :receive)
@@ -315,12 +319,14 @@ defmodule Ineffective.Eval do
   end
 
   defp match({:tuple, patterns}, subject, env) do
-    key = {:tuple, length(patterns)}
+    size = length(patterns)
 
-    with {certainty, env} <- match_alternatives(subject, env, &(&1 == key), fn _ -> false end) do
-      elements =
-        for index <- 0..(length(patterns) - 1)//1, do: Value.project(subject, {:elem, index})
+    {others, matching} = Map.split_with(subject, fn {key, _} -> other_tag?(key, patterns) end)
 
+    with {certainty, env} <-
+           match_alternatives(matching, env, &match?({:tuple, ^size, _}, &1), fn _ -> false end) do
+      elements = for index <- 0..(size - 1)//1, do: Value.project(matching, {:elem, index})
+      certainty = if others == %{}, do: certainty, else: :maybe
       match_parts(patterns, elements, env, certainty)
     end
   end
@@ -372,6 +378,9 @@ defmodule Ineffective.Eval do
     part = Value.widen(subject)
     {:maybe, Enum.into(names, env, &{&1, part})}
   end
+
+  defp other_tag?({:tuple, _size, {:atom, tag}}, [{:const, atom} | _]), do: tag != atom
+  defp other_tag?(_key, _patterns), do: false
 
   defp match_parts(patterns, values, env, certainty) do
     case match_all(patterns, values, env) do

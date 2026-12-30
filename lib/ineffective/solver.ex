@@ -10,65 +10,95 @@ defmodule Ineffective.Solver do
   alias Ineffective.{Beam, Call, Effects, Eval, Spec, Trusted, Value}
 
   # Summaries growing this many times lose their structure to speed up convergence.
-  @max_updates 8
+  @max_updates 4
 
   @type key :: Ineffective.Core.id() | {:reach, Ineffective.Core.id()}
+  @type summaries :: %{key => Call.summary()}
+
+  # `dependents` tells which summaries use a given one.
+  @type result :: %{
+          :summaries => summaries,
+          :dependents => %{key => MapSet.t(key)},
+          optional(atom) => term
+        }
 
   @doc """
-  Returns summaries for all `roots` and their dependencies.
+  Computes summaries for all `roots` and their dependencies.
 
   `assumed` maps functions or modules to labels which are used instead of inferring them.
+  `known` are summaries which were computed before, including everything they depend on.
   """
-  @spec run(Beam.t(), [Ineffective.Core.id()], map) :: %{key => Call.summary()}
-  def run(beam, roots, assumed \\ %{}) do
+  @spec run(Beam.t(), [Ineffective.Core.id()], map, summaries) :: result
+  def run(beam, roots, assumed \\ %{}, known \\ %{}) do
     solver = %{
       beam: beam,
       assumed: assumed,
-      summaries: %{},
+      summaries: known,
       updates: %{},
-      # Those that once had too many latent effects. They stay merged, so that summaries only grow.
-      crowded: MapSet.new(),
       # Which summaries use a given one.
       dependents: %{},
-      # Summaries to compute, as `{updates, -position, key}`. A callee gets a higher position than the
-      # caller that discovers it. Evaluating the highest one first approximates a bottom-up order.
-      # Those updated least often are preferred, so that recursive functions proceed evenly.
-      queue: :gb_sets.new(),
+      # Summaries to compute again.
+      outdated: MapSet.new(),
+      # Those that once had too many latent effects. They stay merged, so that summaries only grow.
+      crowded: MapSet.new(),
+      # Summaries that may still change, in the order of their discovery, most recent first.
+      open: [],
       positions: %{},
-      next_position: 1
+      next_position: 0
     }
 
-    solver =
-      Enum.reduce(roots, solver, fn root, solver -> solver |> discover(root) |> iterate() end)
-
-    solver.summaries
-  end
-
-  # Something that was discovered before, but not evaluated yet, moves to the front.
-  defp discover(solver, key) when is_map_key(solver.summaries, key), do: solver
-
-  defp discover(solver, key) do
-    queue = :gb_sets.del_element(queued(solver, key), solver.queue)
-    positions = Map.put(solver.positions, key, solver.next_position)
-
-    enqueue(
-      %{solver | queue: queue, positions: positions, next_position: solver.next_position + 1},
-      key
-    )
-  end
-
-  defp enqueue(solver, key),
-    do: %{solver | queue: :gb_sets.add_element(queued(solver, key), solver.queue)}
-
-  defp queued(solver, key),
-    do: {Map.get(solver.updates, key, 0), -Map.get(solver.positions, key, 0), key}
-
-  defp iterate(solver) do
-    if :gb_sets.is_empty(solver.queue) do
+    Enum.reduce(roots, solver, fn root, solver ->
+      {solver, _} = follow(solver, root)
       solver
-    else
-      {{_, _, key}, queue} = :gb_sets.take_smallest(solver.queue)
-      evaluate(%{solver | queue: queue}, key)
+    end)
+  end
+
+  # Mutually recursive functions form a group, which is completed before anything that uses it.
+  # Groups are found with Tarjan's algorithm for strongly connected components. The difference is
+  # that calls are only discovered by evaluating functions, so groups may still grow later.
+  #
+  # Returns the lowest position of an open summary the given one depends on, or `:none`, which is
+  # greater than any number.
+  defp follow(solver, key) do
+    cond do
+      is_map_key(solver.positions, key) ->
+        {solver, solver.positions[key]}
+
+      is_map_key(solver.summaries, key) ->
+        {solver, :none}
+
+      true ->
+        position = solver.next_position
+
+        solver = %{
+          solver
+          | open: [key | solver.open],
+            positions: Map.put(solver.positions, key, position),
+            next_position: position + 1
+        }
+
+        {solver, lowest} = evaluate(solver, key)
+        complete(solver, position, lowest)
+    end
+  end
+
+  # Completes the group starting at a position, unless it is part of a larger one.
+  defp complete(solver, position, lowest) when lowest < position, do: {solver, lowest}
+
+  defp complete(solver, position, _lowest) do
+    solver.outdated
+    |> Enum.filter(&(solver.positions[&1] >= position))
+    # The most recent ones are likely used by the others. Those updated least often come first, so
+    # that all members of a group proceed evenly.
+    |> Enum.min_by(&{solver.updates[&1], -solver.positions[&1]}, fn -> nil end)
+    |> case do
+      nil ->
+        {completed, open} = Enum.split_while(solver.open, &(solver.positions[&1] >= position))
+        {%{solver | open: open, positions: Map.drop(solver.positions, completed)}, :none}
+
+      key ->
+        {solver, lowest} = evaluate(solver, key)
+        complete(solver, position, lowest)
     end
   end
 
@@ -76,31 +106,56 @@ defmodule Ineffective.Solver do
     state = %Call{beam: solver.beam, summaries: solver.summaries, assumed: solver.assumed}
     {effects, value, %{depends: depends}} = summarize(state, key)
 
+    solver =
+      solver
+      |> Map.update!(:outdated, &MapSet.delete(&1, key))
+      |> add_dependencies(key, depends)
+      |> update(key, effects, value)
+
+    Enum.reduce(depends, {solver, :none}, fn dependency, {solver, lowest} ->
+      {solver, position} = follow(solver, dependency)
+      {solver, min(lowest, position)}
+    end)
+  end
+
+  defp update(solver, key, effects, value) do
     previous = Map.get(solver.summaries, key, %{effects: Effects.none(), value: Value.none()})
     updates = Map.get(solver.updates, key, 0)
     bound = if updates > @max_updates, do: &Value.widen/1, else: &Value.normalize/1
+
     joined = Effects.join(previous.effects, effects)
     crowded? = key in solver.crowded or Call.too_many_latent?(joined)
     joined = if crowded?, do: Effects.merge_latent(joined), else: joined
+    crowded = if crowded?, do: MapSet.put(solver.crowded, key), else: solver.crowded
+    solver = %{solver | updates: Map.put(solver.updates, key, updates + 1), crowded: crowded}
 
     summary = %{
       effects: bound_latent(joined, bound),
       value: bound.(Value.join(previous.value, value))
     }
 
-    changed? =
-      not is_map_key(solver.summaries, key) or summary.value != previous.value or
-        not Effects.equal?(summary.effects, previous.effects)
+    if is_map_key(solver.summaries, key) and summary.value == previous.value and
+         Effects.equal?(summary.effects, previous.effects) do
+      solver
+    else
+      outdated = Map.get(solver.dependents, key, MapSet.new())
 
-    solver
-    |> then(&if(changed?, do: put_in(&1.summaries[key], summary), else: &1))
-    |> put_in([:updates, key], updates + 1)
-    |> then(
-      &if(crowded?, do: update_in(&1.crowded, fn set -> MapSet.put(set, key) end), else: &1)
-    )
-    |> add_dependencies(key, depends)
-    |> then(&if(changed?, do: outdate_dependents(&1, key), else: &1))
-    |> iterate()
+      %{
+        solver
+        | summaries: Map.put(solver.summaries, key, summary),
+          outdated: MapSet.union(solver.outdated, outdated)
+      }
+    end
+  end
+
+  defp add_dependencies(solver, key, depends) do
+    dependents =
+      for dependency <- depends, reduce: solver.dependents do
+        dependents ->
+          Map.update(dependents, dependency, MapSet.new([key]), &MapSet.put(&1, key))
+      end
+
+    %{solver | dependents: dependents}
   end
 
   defp bound_latent(effects, bound) do
@@ -162,16 +217,4 @@ defmodule Ineffective.Solver do
 
   defp bang?(name) when is_atom(name), do: name |> Atom.to_string() |> String.ends_with?("!")
   defp bang?({:fn, _, _, _}), do: false
-
-  defp add_dependencies(solver, key, depends) do
-    Enum.reduce(depends, solver, fn dependency, solver ->
-      dependents = Map.get(solver.dependents, dependency, MapSet.new())
-
-      put_in(solver.dependents[dependency], MapSet.put(dependents, key))
-      |> discover(dependency)
-    end)
-  end
-
-  defp outdate_dependents(solver, key),
-    do: solver.dependents |> Map.get(key, []) |> Enum.reduce(solver, &enqueue(&2, &1))
 end

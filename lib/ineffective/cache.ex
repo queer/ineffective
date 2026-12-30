@@ -1,0 +1,102 @@
+defmodule Ineffective.Cache do
+  @moduledoc """
+  Keeps summaries of library functions between runs.
+
+  Most of the time is spent on Elixir, OTP and dependencies, which rarely change. The summary of a
+  function is kept if nothing it depends on belongs to the checked modules. It is valid as long as
+
+    * the files of all other modules and the assumptions are the same,
+    * the same protocols are implemented by the checked modules, and
+    * nothing that was looked up, but did not exist, is now part of the checked modules.
+  """
+
+  alias Ineffective.{Beam, Solver}
+
+  @version 1
+
+  @doc "Returns the summaries stored in a file that are still valid."
+  @spec load(Path.t(), Beam.t(), [module], map) :: Solver.summaries()
+  def load(path, beam, modules, assumed) do
+    key = key(beam, modules, assumed)
+
+    with {:ok, binary} <- File.read(path),
+         {:ok, {^key, missing, summaries}} <- decode(binary),
+         false <- Enum.any?(missing, &found?(beam, &1)) do
+      Beam.add_missing(beam, missing)
+      summaries
+    else
+      _ -> %{}
+    end
+  end
+
+  @doc """
+  Stores the summaries that do not depend on the given modules.
+
+  `known` are those returned by `load/4`. Nothing is written if there are no others.
+  """
+  @spec store(Path.t(), Beam.t(), [module], map, Solver.summaries(), Solver.result()) :: :ok
+  def store(path, beam, modules, assumed, known, %{summaries: all, dependents: dependents}) do
+    checked = MapSet.new(modules)
+    outside = for key <- Map.keys(all), module(key) in checked, do: key
+    summaries = Map.drop(all, MapSet.to_list(dependents(outside, dependents)))
+
+    if map_size(summaries) > map_size(known) do
+      # Functions missing in other modules will not appear, as the files are the same.
+      missing =
+        Enum.filter(Beam.missing(beam), fn
+          {module, _, _} -> module in checked
+          _module -> true
+        end)
+
+      content = {key(beam, modules, assumed), missing, summaries}
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, :erlang.term_to_binary(content, compressed: 1))
+    end
+
+    :ok
+  end
+
+  defp found?(beam, {_, _, _} = id), do: Beam.exported?(beam, id)
+  defp found?(beam, module), do: Beam.exists?(beam, module)
+
+  defp decode(binary) do
+    {:ok, :erlang.binary_to_term(binary)}
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp key(beam, modules, assumed) do
+    modules = MapSet.new(modules)
+    files = for {module, file} <- beam.index, module not in modules, do: {module, stat(file)}
+
+    implementations =
+      for module <- modules, Beam.implemented_protocol(beam, module) != nil, do: module
+
+    :erlang.md5(
+      :erlang.term_to_binary({@version, Enum.sort(files), assumed, Enum.sort(implementations)})
+    )
+  end
+
+  defp stat(binary) when is_binary(binary), do: :erlang.md5(binary)
+
+  defp stat(file) do
+    %{size: size, mtime: mtime} = File.stat!(file)
+    {file, size, mtime}
+  end
+
+  defp module({:reach, {module, _, _}}), do: module
+  defp module({module, _, _}), do: module
+
+  # The given summaries and everything that depends on them.
+  defp dependents(keys, dependents, seen \\ MapSet.new())
+  defp dependents([], _dependents, seen), do: seen
+
+  defp dependents([key | rest], dependents, seen) do
+    if key in seen do
+      dependents(rest, dependents, seen)
+    else
+      more = dependents |> Map.get(key, []) |> Enum.to_list()
+      dependents(more ++ rest, dependents, MapSet.put(seen, key))
+    end
+  end
+end
