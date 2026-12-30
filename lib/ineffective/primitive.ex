@@ -26,7 +26,6 @@ defmodule Ineffective.Primitive do
     {:maps, :from_list, 1},
     {:maps, :get, 2},
     {:maps, :iterator, 1},
-    {:maps, :iterator, 2},
     {:maps, :keys, 1},
     {:maps, :merge, 2},
     {:maps, :next, 1},
@@ -47,6 +46,7 @@ defmodule Ineffective.Primitive do
     {:erlang, :exit, 1},
     {:erlang, :raise, 3},
     {:erlang, :throw, 1},
+    {:maps, :iterator, 2},
     {Kernel, :struct, 2},
     {Kernel, :struct!, 2},
     # Reads a field written as `x.y`, for which `x` may also be a module.
@@ -80,6 +80,14 @@ defmodule Ineffective.Primitive do
 
   def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
     do: failure(state, id, raised(class, reason))
+
+  # The order is an atom, or a function comparing two keys.
+  def call(state, {:maps, :iterator, 2}, [map, order]) do
+    key = Value.elements(pure(:maps, :keys, [map]))
+    compare = Map.reject(order, &match?({{:atom, _}, _}, &1))
+    {effects, _value, state} = Call.run(state, :apply, [compare, key, key])
+    {effects, pure(:maps, :iterator, [map]), state}
+  end
 
   # `module.function` without parentheses is deprecated for modules in variables. It is supported
   # if the module is known, but not reported as unknown otherwise: any access to a field would be.
@@ -256,7 +264,7 @@ defmodule Ineffective.Primitive do
   defp pure(:maps, :to_list, [map]), do: Value.list(Value.tuple([keys(map), values(map)]))
 
   # An iterator is represented by the list of its pairs.
-  defp pure(:maps, :iterator, [map | _order]), do: pure(:maps, :to_list, [map])
+  defp pure(:maps, :iterator, [map]), do: pure(:maps, :to_list, [map])
 
   defp pure(:maps, :next, [iterator]) do
     pair = Value.elements(iterator)

@@ -518,14 +518,44 @@ defmodule IneffectiveTest do
     end
   end
 
+  describe "built-in functions" do
+    test "call the functions they are given" do
+      assert effects("def run, do: :maps.iterator(%{a: 1}, fn _, _ -> IO.puts(1) == :ok end)") ==
+               [:io]
+
+      assert effects("def run, do: :maps.iterator(%{a: 1}, :ordered)") == []
+
+      code =
+        "def run(s), do: Code.string_to_quoted(s, static_atoms_encoder: fn _, _ -> IO.puts(1) end)"
+
+      assert effects(code, "", {:run, 1}) == [:io]
+    end
+
+    test "exit if a process does not answer" do
+      assert effects("def run, do: :gen_server.call(A, 1)") == [:exit, :message]
+      assert effects("def run, do: :gen_server.cast(A, 1)") == [:message]
+    end
+
+    test "are told apart by arity" do
+      assert effects("def run(state), do: :rand.jump(state)", "", {:run, 1}) == []
+      assert effects("def run, do: :rand.jump()") == [:random]
+    end
+  end
+
   describe "messages" do
     test "of unknown content do not contain functions" do
       wrapper = "def call(x), do: :gen_server.call(A, x)"
       run = &effects("def run, do: Wrapper.call(#{&1})", "defmodule Wrapper do\n#{wrapper}\nend")
 
-      assert run.("hd(:ets.lookup(:a, 1))") == [:message, :state]
-      assert run.("{:run, fn -> IO.puts(1) end}") == [:io, :message]
-      assert run.("{:run, fn -> hd(:ets.lookup(:a, 1)).() end}") == [:dynamic, :message, :state]
+      assert run.("hd(:ets.lookup(:a, 1))") == [:exit, :message, :state]
+      assert run.("{:run, fn -> IO.puts(1) end}") == [:exit, :io, :message]
+
+      assert run.("{:run, fn -> hd(:ets.lookup(:a, 1)).() end}") == [
+               :dynamic,
+               :exit,
+               :message,
+               :state
+             ]
     end
   end
 
@@ -694,6 +724,7 @@ defmodule IneffectiveTest do
       assert effects("def run, do: Task.async(fn -> raise(\"a\") end)") == [:message, :process]
 
       assert effects("def run, do: :erpc.call(:a, fn -> raise(\"a\") end)") == [
+               :exit,
                :net,
                :process,
                :raise

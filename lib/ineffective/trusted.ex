@@ -153,14 +153,15 @@ defmodule Ineffective.Trusted do
     {:dets, [:fs, :state], :all},
     {:disk_log, [:fs, :state], :all},
     {:mnesia, [:fs, :net, :state, :dynamic], :all},
-    {:rand, [], ~w(seed_s uniform_s uniform_real_s normal_s jump exro928ss_next mwc59)a},
+    {:rand, [], ~w(uniform_s uniform_real_s normal_s exro928ss_next mwc59)a},
+    {:rand, [], [jump: 1, seed_s: 2]},
     {:rand, [:random], :all},
     {:random, [:random], :all},
     {:crypto, [:random],
      ~w(generate_key rand_bytes rand_seed rand_seed_alg rand_seed_alg_s rand_seed_s rand_uniform
         sign strong_rand_bytes strong_rand_range strong_rand_float)a},
     {:crypto, [],
-     ~w(hash hash_final hash_finalXOF hash_init hash_update hash_equals hash_xof mac macN mac_final
+     ~w(hash hash_final hash_final_xof hash_init hash_update hash_equals hash_xof mac macN mac_final
         mac_finalN mac_init mac_update crypto_one_time crypto_one_time_aead crypto_init
         crypto_update crypto_final exor mod_pow verify compute_key bytes_to_integer supports
         hash_info cipher_info pbkdf2_hmac)a},
@@ -183,7 +184,10 @@ defmodule Ineffective.Trusted do
     {:io_lib, [], :all},
     {:user, [:io], :all},
     {Logger, [:io], :all},
-    {Logger, [:state], ~w(metadata reset_metadata)a},
+    {Logger, [:state], ~w(metadata reset_metadata delete_process_level get_process_level
+        put_process_level)a},
+    {:logger, [:state], ~w(get_process_metadata set_process_metadata unset_process_metadata
+        update_process_metadata)a},
     {:logger, [:io], :all},
     {:error_logger, [:io], :all},
     {:gen_tcp, [:net], :all},
@@ -201,16 +205,22 @@ defmodule Ineffective.Trusted do
     {:net, [:net], :all},
     {:net_adm, [:net], :all},
     {:net_kernel, [:net], :all},
+    {:global, [:process, :message, :exit], ~w(send)a},
     {:global, [:process], :all},
     {:pg, [:net, :process], :all},
     {:rpc, [:net, :process, :dynamic], ~w(parallel_eval pmap)a},
     {:rpc, [:net, :process], :all},
+    # What the called function raises is passed on, and only known if it is given to `call`.
+    {:erpc, [:net, :process, :raise, :exit], ~w(call)a},
+    {:erpc, [:net, :process, :raise, :throw, :exit],
+     ~w(check_response receive_response wait_response)a},
     {:erpc, [:net, :process], :all},
     {:ssl, [:net], :all},
     {:httpc, [:net], :all},
     {:ftp, [:net], :all},
     {:ssh, [:net], :all},
     {:ssh_sftp, [:net], :all},
+    {:code, [:code, :fs], ~w(get_object_code where_is_file)a},
     {:code, [:code], :all},
     {:erl_eval, [:code, :dynamic], :all},
     {:compile, [:code, :dynamic], :all},
@@ -236,16 +246,29 @@ defmodule Ineffective.Trusted do
     {Config.Reader, [:code, :dynamic, :fs], ~w(eval! read! read_imports!)a},
     {Macro, [:code, :dynamic],
      ~w(expand expand_literal expand_literals expand_once struct! struct_info!)a},
+    # Synchronous requests exit if there is no such process, or no reply in time.
+    {:gen, [:process, :message, :exit], ~w(call stop)a},
     {:gen, [:process, :message], :all},
-    {:gen_server, [:message], ~w(abcast call cast multi_call receive_response reply send_request
+    {:gen_server, [:message, :exit], ~w(call)a},
+    {:gen_server, [:process, :message, :exit], ~w(stop)a},
+    {:gen_server, [:message], ~w(abcast cast multi_call receive_response reply send_request
         wait_response check_response)a},
     {:gen_server, [:process, :message], :all},
-    {:gen_statem, [:message], ~w(call cast reply send_request receive_response)a},
+    {:gen_statem, [:message, :exit], ~w(call)a},
+    {:gen_statem, [:process, :message, :exit], ~w(stop)a},
+    {:gen_statem, [:message], ~w(cast reply send_request receive_response)a},
     {:gen_statem, [:process, :message], :all},
+    {:gen_event, [:process, :message, :exit],
+     ~w(add_handler add_sup_handler call delete_handler stop
+        swap_handler swap_sup_handler sync_notify which_handlers)a},
     {:gen_event, [:process, :message], :all},
     {:supervisor, [], ~w(check_childspecs)a},
-    {:supervisor, [:process, :message, :dynamic], :all},
+    {:supervisor, [:process, :message, :exit, :dynamic], :all},
+    {:proc_lib, [:process, :message, :exit], ~w(stop)a},
     {:proc_lib, [:process], :all},
+    {:sys, [:process, :message, :exit],
+     ~w(change_code get_state get_status install log log_to_file
+        no_debug remove replace_state resume statistics suspend terminate trace)a},
     {:sys, [:process, :message], :all},
     {:timer, [:time], ~w(sleep)a},
     {:timer, [], ~w(hms hours minutes now_diff seconds)a},
@@ -262,13 +285,14 @@ defmodule Ineffective.Trusted do
     {Inspect.Algebra, [], ~w(to_doc to_doc_with_opts)a},
     {Inspect.Opts, [], ~w(default_inspect_fun)a},
     # Which strings are valid identifiers depends on how Elixir was built.
-    {Macro, [], ~w(classify_atom inspect_atom to_string)a},
+    {Macro, [], ~w(classify_atom inspect_atom)a},
+    {Macro, [], [to_string: 1]},
     # Describes strings that are no valid Unicode, whose content could be anything.
     {UnicodeConversionError, [], ~w(exception)a},
     # Streams of files and devices have effects when used, which may be where nothing is known
     # about them anymore. They are thus counted where a stream is created. See
     # `@eager_streams`.
-    {File, [:fs], ~w(stream!)a},
+    {File, [:fs, :raise], ~w(stream!)a},
     {IO, [:io], ~w(binstream stream warn)a},
     {Kernel, [], ~w(inspect)a},
     # The functions called by these arrive as a message, or as an argument of `init/1`.
@@ -278,8 +302,8 @@ defmodule Ineffective.Trusted do
     {GenServer, [:message], ~w(abcast cast)a},
     {Task, [:process, :message], ~w(async)a},
     {Task.Supervised, [:process, :message], :all},
-    {Task.Supervisor, [:process, :message], ~w(async async_nolink start_child)a},
-    {DynamicSupervisor, [:process, :message, :dynamic], ~w(start_child)a},
+    {Task.Supervisor, [:process, :message, :exit], ~w(async async_nolink start_child)a},
+    {DynamicSupervisor, [:process, :message, :exit, :dynamic], ~w(start_child)a},
     # The default ports are configuration, which is set by the application starting Elixir.
     {URI, [], [default_port: 1]},
     # Reads a field written as `map.field()`, and warns that this is deprecated.
@@ -290,7 +314,9 @@ defmodule Ineffective.Trusted do
   # Modules, or some of their functions, which call functions they are given.
   @calls_arguments [:dets, :disk_log, :erpc, :httpc, :json, :logger, :rpc, :ssl, Logger] ++
                      [{:global, :trans}, {:global, :register_name}, {:global, :re_register_name}] ++
-                     [{:global, :register_name_external}]
+                     [{:global, :register_name_external}, {Code, :string_to_quoted}] ++
+                     [{Code, :string_to_quoted!}, {Code, :string_to_quoted_with_comments}] ++
+                     [{Code, :string_to_quoted_with_comments!}]
 
   # Modules which send functions they are given to other processes, which call them. A server may
   # not do so, but `Agent` and others are based on this. If it does, the sender decides what is run.
@@ -396,6 +422,9 @@ defmodule Ineffective.Trusted do
     {:erpc, :multicast, 4} => {:spawn, :mfa, 1},
     {:erpc, :send_request, 2} => {:spawn, :fun, 1},
     {:erpc, :send_request, 4} => {:spawn, :mfa, 1},
+    {:io_lib, :print, 2} => {:call, :fun, 1},
+    {:net, :call, 4} => {:spawn, :mfa, 1},
+    {:net, :cast, 4} => {:spawn, :mfa, 1},
     {:rpc, :async_call, 4} => {:spawn, :mfa, 1},
     {:rpc, :block_call, 4} => {:spawn, :mfa, 1},
     {:rpc, :block_call, 5} => {:spawn, :mfa, 1},
