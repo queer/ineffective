@@ -46,7 +46,9 @@ defmodule Ineffective.Primitive do
     {:erlang, :exit, 1},
     {:erlang, :raise, 3},
     {:erlang, :throw, 1},
+    {:maps, :fold, 3},
     {:maps, :iterator, 2},
+    {Supervisor, :init_child, 1},
     {Kernel, :struct, 2},
     {Kernel, :struct!, 2},
     # Reads a field written as `x.y`, for which `x` may also be a module.
@@ -87,6 +89,30 @@ defmodule Ineffective.Primitive do
     compare = Map.reject(order, &match?({{:atom, _}, _}, &1))
     {effects, _value, state} = Call.run(state, :apply, [compare, key, key])
     {effects, pure(:maps, :iterator, [map]), state}
+  end
+
+  # Its loop over an iterator is too complex to keep track of the accumulator. `Enum.reduce/3` calls
+  # this for maps, so its result would be unknown even for lists.
+  def call(state, {:maps, :fold, 3}, [fun, acc, map]) do
+    pair = [map, pure(:maps, :to_list, [map])] |> Value.join() |> Value.elements()
+    [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
+
+    Call.fold(state, acc, &Call.run(&2, :apply, [fun, key, value, &1]))
+  end
+
+  # Private, and used wherever Elixir accepts a child of a supervisor: a module, a module with an
+  # argument, or a specification. It calls itself for a module, which would be too complex.
+  def call(state, {Supervisor, :init_child, 1}, [child]) do
+    [module, arg] = for index <- 0..1, do: Value.project(child, {:elem, index})
+    {effects, spec, state} = Call.run(state, {:remote, :child_spec}, [module, arg])
+
+    {more_effects, default, state} =
+      Call.run(state, {:remote, :child_spec}, [child, Value.items([])])
+
+    specified =
+      Map.reject(child, &(match?({{:atom, _}, _}, &1) or match?({{:tuple, 2, _}, _}, &1)))
+
+    {Effects.join(effects, more_effects), Value.join([spec, default, specified]), state}
   end
 
   # `module.function` without parentheses is deprecated for modules in variables. It is supported

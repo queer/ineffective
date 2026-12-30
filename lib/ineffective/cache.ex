@@ -7,12 +7,13 @@ defmodule Ineffective.Cache do
 
     * the files of all other modules and the assumptions are the same,
     * the same protocols are implemented by the checked modules, and
-    * nothing that was looked up, but did not exist, is now part of the checked modules.
+    * nothing that was looked up, but did not exist, is now part of the checked modules, and
+    * where any module with some function could be meant, the checked ones with it are the same.
   """
 
   alias Ineffective.{Beam, Solver}
 
-  @version 1
+  @version 2
 
   @doc "Returns the summaries stored in a file that are still valid."
   @spec load(Path.t(), Beam.t(), [module], map) :: Solver.summaries()
@@ -20,8 +21,9 @@ defmodule Ineffective.Cache do
     key = key(beam, modules, assumed)
 
     with {:ok, binary} <- File.read(path),
-         {:ok, {^key, missing, summaries}} <- decode(binary),
-         false <- Enum.any?(missing, &found?(beam, &1)) do
+         {:ok, {^key, missing, exporters, summaries}} <- decode(binary),
+         false <- Enum.any?(missing, &found?(beam, &1)),
+         true <- Enum.all?(exporters, &same_exporters?(beam, modules, &1)) do
       Beam.add_missing(beam, missing)
       summaries
     else
@@ -48,7 +50,8 @@ defmodule Ineffective.Cache do
           _module -> true
         end)
 
-      content = {key(beam, modules, assumed), missing, summaries}
+      exporters = Beam.exporters_asked(beam, modules)
+      content = {key(beam, modules, assumed), missing, exporters, summaries}
       File.mkdir_p!(Path.dirname(path))
       File.write!(path, :erlang.term_to_binary(content, compressed: 1))
     end
@@ -58,6 +61,9 @@ defmodule Ineffective.Cache do
 
   defp found?(beam, {_, _, _} = id), do: Beam.exported?(beam, id)
   defp found?(beam, module), do: Beam.exists?(beam, module)
+
+  defp same_exporters?(beam, modules, {name, exporters}),
+    do: beam |> Beam.exporters(name) |> Map.take(modules) == exporters
 
   defp decode(binary) do
     {:ok, :erlang.binary_to_term(binary)}

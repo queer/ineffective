@@ -21,6 +21,8 @@ defmodule Ineffective.Trusted do
     * `:time` - reading clocks and sleeping
     * `:random` - randomness and unique references
     * `:code` - loading or evaluating code
+    * `:telemetry` - running handlers of `:telemetry` events. What they do is not included, as they
+      are attached at run time. Neither their results nor failures reach the caller.
     * `:raise`, `:throw`, `:exit` - exceptions raised on purpose. Failures which any expression can
       have, such as a failed match, are not tracked. Neither are errors raised by Elixir and OTP for
       invalid arguments, but functions of these with a name ending in `!` do have the effect.
@@ -38,6 +40,7 @@ defmodule Ineffective.Trusted do
     :time,
     :random,
     :code,
+    :telemetry,
     :raise,
     :throw,
     :exit,
@@ -47,6 +50,8 @@ defmodule Ineffective.Trusted do
   # {module, labels, names}. A name covers all arities unless one is given.
   # `:all` covers the functions of a module which are not listed elsewhere.
   @functions [
+    # Not part of OTP, but there is no other way to tell its handlers apart from unknown code.
+    {:telemetry, [:telemetry], ~w(execute execute_lazy)a},
     {:erlang, [], ~w(+ - * / /= =/= == =:= =< < >= > ++ -- abs adler32 adler32_combine and append
         append_element atom_to_binary atom_to_list band binary_part binary_to_atom
         binary_to_existing_atom binary_to_float binary_to_integer binary_to_list binary_to_term
@@ -227,7 +232,10 @@ defmodule Ineffective.Trusted do
     {:elixir_compiler, [:code, :dynamic], :all},
     {:elixir_dispatch, [:code, :dynamic], :all},
     {:elixir_expand, [:code, :dynamic], :all},
-    {:elixir_module, [:state], ~w(compiler_modules data_tables is_open mode)a},
+    {:elixir_dispatch, [:code], ~w(find_import find_imports)a},
+    # Informs compilation tracers, which are part of the compiler.
+    {:elixir_env, [:code], ~w(trace)a},
+    {:elixir_module, [:state], ~w(compiler_modules data_tables file is_open mode)a},
     {:elixir_module, [:random, :state], ~w(next_counter)a},
     {:elixir_module, [:code, :dynamic], :all},
     {Module.ParallelChecker, [:code, :dynamic], :all},
@@ -262,6 +270,9 @@ defmodule Ineffective.Trusted do
         swap_handler swap_sup_handler sync_notify which_handlers)a},
     {:gen_event, [:process, :message], :all},
     {:supervisor, [], ~w(check_childspecs)a},
+    {:supervisor, [:process, :message, :exit],
+     ~w(count_children delete_child get_childspec restart_child start_child start_link
+        terminate_child which_children)a},
     {:supervisor, [:process, :message, :exit, :dynamic], :all},
     {:proc_lib, [:process, :message, :exit], ~w(stop)a},
     {:proc_lib, [:process], :all},
@@ -302,7 +313,7 @@ defmodule Ineffective.Trusted do
     {Task, [:process, :message], ~w(async)a},
     {Task.Supervised, [:process, :message], :all},
     {Task.Supervisor, [:process, :message, :exit], ~w(async async_nolink start_child)a},
-    {DynamicSupervisor, [:process, :message, :exit, :dynamic], ~w(start_child)a},
+    {DynamicSupervisor, [:process, :message, :exit], ~w(start_child)a},
     # The default ports are configuration, which is set by the application starting Elixir.
     {URI, [], [default_port: 1]},
     # Reads a field written as `map.field()`, and warns that this is deprecated.
@@ -336,7 +347,8 @@ defmodule Ineffective.Trusted do
 
   # Atoms which are no modules, but often occur where one is optional. The last ones are removed
   # modules which `Enum` still supports as an argument.
-  @not_modules [nil, true, false, :asc, :desc, :Dict, :HashDict, :HashSet]
+  # `Plug.MissingAdapter` stands for a connection that does not exist.
+  @not_modules [nil, true, false, :asc, :desc, :Dict, :HashDict, :HashSet, Plug.MissingAdapter]
 
   # Effects a module or function only uses internally, which cannot be observed from the outside.
   # `Enum.max/2` and others use a unique reference to recognize the first element. `maps` marks
@@ -377,6 +389,8 @@ defmodule Ineffective.Trusted do
     {:erts_internal, :spawn_system_process, 3} => {:spawn, :mfa, 0},
     {:erts_internal, :dist_spawn_request, 4} => {:spawn, :mfa_tuple, 1},
     {:proc_lib, :spawn, 1} => {:spawn, :fun, 0},
+    {:telemetry, :execute_lazy, 2} => {:call, :fun, 1},
+    {:telemetry, :execute_lazy, 3} => {:call, :fun, 2},
     {:proc_lib, :spawn, 2} => {:spawn, :fun, 1},
     {:proc_lib, :spawn, 3} => {:spawn, :mfa, 0},
     {:proc_lib, :spawn, 4} => {:spawn, :mfa, 1},
@@ -449,6 +463,10 @@ defmodule Ineffective.Trusted do
     {:gen_statem, :start_link, 4} => {:spawn, {:callbacks, :gen_statem}, 1},
     {:gen_statem, :start_monitor, 3} => {:spawn, {:callbacks, :gen_statem}, 0},
     {:gen_statem, :start_monitor, 4} => {:spawn, {:callbacks, :gen_statem}, 1},
+    {:supervisor, :start_link, 2} => {:spawn, :supervisor, 0},
+    {:supervisor, :start_link, 3} => {:spawn, :supervisor, 1},
+    {:supervisor, :start_child, 2} => {:spawn, :child, 1},
+    {DynamicSupervisor, :start_child, 2} => {:spawn, :any_child, 1},
     {:gen, :start, 5} => {:spawn, {:callbacks, :gen}, 2},
     {:gen, :start, 6} => {:spawn, {:callbacks, :gen}, 3},
     {Agent, :start, 3} => {:spawn, :mfa, 0},

@@ -114,6 +114,50 @@ defmodule Ineffective.Beam do
     exported?
   end
 
+  @doc "All modules with a function of that name, and its arities."
+  @spec exporters(t, atom) :: %{module => [arity]}
+  def exporters(beam, name) do
+    memoize(beam, {:exporters, name}, fn ->
+      memoize(beam, :names_exported, fn ->
+        :ets.insert(beam.table, read_exporters(beam))
+        true
+      end)
+
+      case :ets.lookup(beam.table, {:exported_by, name}) do
+        [{_, exporters}] -> Map.new(exporters)
+        [] -> %{}
+      end
+    end)
+  end
+
+  defp read_exporters(beam) do
+    beam.index
+    |> Task.async_stream(
+      fn {module, file} ->
+        case :beam_lib.chunks(file, [:exports]) do
+          {:ok, {_, exports: exports}} ->
+            {module, Enum.group_by(exports, &elem(&1, 0), &elem(&1, 1))}
+
+          _ ->
+            {module, %{}}
+        end
+      end,
+      ordered: false,
+      timeout: :infinity
+    )
+    |> Enum.flat_map(fn {:ok, {module, exports}} ->
+      for {name, arities} <- exports, do: {{:exported_by, name}, {module, arities}}
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Map.to_list()
+  end
+
+  @doc "The names given to `exporters/2`, with those of the given modules that were found."
+  def exporters_asked(beam, modules) do
+    for [name, exporters] <- :ets.match(beam.table, {{:exporters, :"$1"}, :"$2"}),
+        do: {name, Map.take(exporters, modules)}
+  end
+
   @doc "The attributes of a module in the abstract format, such as types and specs."
   def forms(beam, module), do: lookup(beam, module, {:forms, module}, [])
 

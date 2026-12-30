@@ -111,7 +111,7 @@ defmodule Ineffective.Report do
   defp unknown(:value), do: "calls a function that cannot be determined"
   defp unknown(:depth), do: "has too many nested callbacks to be analysed"
   defp unknown(:nif_start), do: "is implemented in native code"
-  defp unknown(:apply), do: "calls a module that cannot be determined"
+  defp unknown(:apply_mfa), do: "calls a module that cannot be determined"
   defp unknown({:apply_name, module}), do: "calls an unknown function of #{inspect(module)}"
   defp unknown({:callbacks, _}), do: "uses a callback module that cannot be determined"
 

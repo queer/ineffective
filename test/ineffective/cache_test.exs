@@ -20,7 +20,7 @@ defmodule Ineffective.CacheTest do
   end
 
   defp summaries(path) do
-    {_key, _missing, summaries} = path |> File.read!() |> :erlang.binary_to_term()
+    {_key, _missing, _exporters, summaries} = path |> File.read!() |> :erlang.binary_to_term()
     summaries
   end
 

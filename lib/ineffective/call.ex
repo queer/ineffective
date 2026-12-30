@@ -70,9 +70,9 @@ defmodule Ineffective.Call do
   # How often a recursive value is unfolded before it is widened.
   @max_unfold 8
 
-  # The latent effects of calling and enumerating something available, see `reach_summary/2`.
-  @calls_available {:reach, %{{:sym, {:param, 0}, []} => []}, []}
-  @enumerates_available {{:dispatch, Enumerable, :reduce}, %{{:sym, {:param, 0}, []} => []}, []}
+  # The parameters of a reach summary: whatever a function is given, and whatever it captured.
+  @given 0
+  @captured 1
 
   # The site of a call is only known to its caller, which fills it in with `locate/2`.
   @here :here
@@ -235,8 +235,10 @@ defmodule Ineffective.Call do
       else: remote(state, module, name, args)
   end
 
-  defp resolve(state, {:remote, name}, alternative, args),
-    do: unknown_module(state, alternative, {:remote, name, length(args)})
+  defp resolve(state, {:remote, _} = op, {{:kind, :atom}, _}, args),
+    do: unknown_module(state, op, args)
+
+  defp resolve(state, {:remote, _}, _alternative, _args), do: nothing(state)
 
   # See `Ineffective.Trusted.assumes_pure_callbacks?/1`.
   defp resolve(state, {:callback, _}, {key, _}, args) when key in [:opaque, {:kind, :atom}],
@@ -248,22 +250,24 @@ defmodule Ineffective.Call do
   defp resolve(state, :apply_mfa, {{:atom, module}, _}, args),
     do: run(state, {:apply_name, module}, args)
 
-  defp resolve(state, :apply_mfa, alternative, _args),
-    do: unknown_module(state, alternative, :apply)
+  defp resolve(state, :apply_mfa, {{:kind, :atom}, _}, args),
+    do: unknown_module(state, :apply_mfa, args)
+
+  defp resolve(state, :apply_mfa, _alternative, _args), do: nothing(state)
 
   defp resolve(state, {:apply_name, module}, {{:atom, name}, _}, [args]),
     do: apply_list(state, module, name, args)
 
   # `apply(__MODULE__, action, [conn, params])` can call any exported function with two arguments.
   # In Elixir and OTP, that would be too many to be of use.
-  defp resolve(state, {:apply_name, module} = op, {key, _} = alternative, [args])
+  defp resolve(state, {:apply_name, module} = op, {key, _}, [args])
        when key in [:opaque, {:kind, :atom}] do
     cond do
       data?(state, module) ->
         nothing(state)
 
       Beam.standard?(state.beam, module) or not Beam.readable?(state.beam, module) ->
-        unknown_module(state, alternative, op)
+        unknown(state, op)
 
       true ->
         names = state.beam |> Beam.exports(module) |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
@@ -315,8 +319,7 @@ defmodule Ineffective.Call do
     end
   end
 
-  defp resolve(state, {:callbacks, _} = op, alternative, _args),
-    do: unknown_module(state, alternative, op)
+  defp resolve(state, {:callbacks, _} = op, {{:kind, :atom}, _}, _args), do: unknown(state, op)
 
   # Calling something else fails.
   defp resolve(state, _op, _alternative, _args), do: nothing(state)
@@ -353,7 +356,7 @@ defmodule Ineffective.Call do
   defp any_module(state, op, capabilities, args) do
     if :dynamic in capabilities or :atom in capabilities or
          (op == :apply_mfa and unknown_name?(hd(args))) do
-      unknown(state, with({:remote, name} <- op, do: {:remote, name, length(args)}))
+      unknown_module(state, op, args)
     else
       modules =
         Enum.flat_map(capabilities, fn
@@ -383,10 +386,21 @@ defmodule Ineffective.Call do
 
   defp callable?(_state, _op, _module, _arity), do: true
 
-  defp unknown_module(state, {{:kind, :atom}, _}, reason), do: unknown(state, reason)
-  defp unknown_module(state, {:opaque, _}, reason), do: unknown(state, reason)
+  # Functions like `__schema__/1` are generated, and only make sense for modules of a certain kind. As
+  # all code is known when checking, the module is one of these. Other names are too common.
+  defp unknown_module(state, {:remote, name}, args) do
+    arity = length(args)
+    exporters = if reflection?(name), do: Beam.exporters(state.beam, name), else: %{}
 
-  defp unknown_module(state, _alternative, _reason), do: nothing(state)
+    case for {module, arities} <- exporters, arity in arities, do: module do
+      [] -> unknown(state, {:remote, name, arity})
+      modules -> each(state, Enum.sort(modules), &remote(&2, &1, name, args))
+    end
+  end
+
+  defp unknown_module(state, op, _args), do: unknown(state, op)
+
+  defp reflection?(name), do: String.starts_with?(Atom.to_string(name), "__")
 
   defp apply_list(state, module, name, args) do
     each(state, args, fn
@@ -536,17 +550,17 @@ defmodule Ineffective.Call do
 
   ## Reachable functions
 
-  # Calls any of the `callable` functions, any number of times, with whatever is `available`. What is
-  # merely available is only called if one of these functions calls something it is given.
-  defp reach(state, callable, available) do
-    key = {:reach, callable, available}
+  # Calls any of the `callable` functions, any number of times, with whatever is `given`. What is merely
+  # given is only called if one of these functions calls something it is given.
+  defp reach(state, callable, given) do
+    key = {:reach, callable, given}
 
     case state.memo do
       %{^key => {effects, value}} ->
         {effects, value, state}
 
       %{} ->
-        {effects, value, state} = run_reach(state, callable, available)
+        {effects, value, state} = run_reach(state, callable, given)
         {effects, value, put_in(state.memo[key], {effects, value})}
     end
   end
@@ -569,18 +583,16 @@ defmodule Ineffective.Call do
     {effects, value, state}
   end
 
-  defp run_reach(state, callable, available) do
+  defp run_reach(state, callable, given) do
     closure = %{
+      captured: callable,
       callable: callable,
-      available: MapSet.union(callable, available),
-      called: MapSet.new(),
-      calls: :nothing,
-      effects: Effects.none(),
-      latent: Effects.none()
+      given: given,
+      effects: Effects.none()
     }
 
     {closure, state} = close_reach(state, closure)
-    value = Value.opaque(closure.available)
+    value = Value.opaque(available(closure))
 
     {effects, state} =
       Enum.reduce(closure.callable, {closure.effects, state}, fn
@@ -597,55 +609,60 @@ defmodule Ineffective.Call do
           acc
       end)
 
-    {effects, state} =
-      Enum.reduce(closure.latent.latent, {effects, state}, fn latent, {effects, state} ->
-        {more, state} = instantiate_latent(state, latent, [value])
-        {Effects.join(effects, more), state}
-      end)
-
     {effects, value, state}
   end
 
+  defp available(closure), do: MapSet.union(closure.captured, closure.given)
+
   # Collects the functions that are called, and everything they return or pass on.
   defp close_reach(state, closure) do
-    case Enum.filter(closure.callable, &(match?({:fun, _}, &1) and &1 not in closure.called)) do
-      [] ->
-        {closure, state}
+    functions = for {:fun, id} <- closure.callable, do: id
 
-      functions ->
-        {closure, state} =
-          Enum.reduce(functions, {closure, state}, fn {:fun, id} = function, {closure, state} ->
-            {summary, state} = summary(state, {:reach, id})
-            {add_called(closure, function, summary), state}
-          end)
+    {next, state} =
+      Enum.reduce(functions, {closure, state}, fn id, {closure, state} ->
+        {summary, state} = summary(state, {:reach, id})
+        add_called(state, closure, id, summary)
+      end)
 
-        callable =
-          MapSet.union(
-            closure.callable,
-            called_available(state.beam, closure.calls, closure.available)
-          )
-
-        close_reach(state, %{closure | callable: callable})
-    end
+    if next.callable == closure.callable and next.given == closure.given,
+      do: {next, state},
+      else: close_reach(state, next)
   end
 
-  defp add_called(closure, function, %{effects: effects, value: value}) do
-    {calls, latent} = Map.pop(effects.latent, @calls_available)
-    {enumerates, latent} = Map.pop(latent, @enumerates_available)
+  defp add_called(state, closure, id, %{effects: effects, value: value}) do
+    given = Value.opaque(available(closure))
 
-    %{
-      closure
-      | available: MapSet.union(closure.available, Value.capabilities(value)),
-        calls:
-          cond do
-            calls != nil -> :anything
-            enumerates != nil and closure.calls == :nothing -> :known
-            true -> closure.calls
-          end,
-        called: MapSet.put(closure.called, function),
-        effects: Effects.join(closure.effects, %{effects | latent: %{}}),
-        latent: Effects.join(closure.latent, %{labels: %{}, latent: latent})
-    }
+    # What a function captured is found in the same value. If it was created by another function, it
+    # may also have captured something that one was given.
+    created? = {:fun, id} in closure.given
+    captured = if created?, do: given, else: Value.opaque(closure.captured)
+
+    {used, latent} =
+      Map.split_with(effects.latent, fn {{op, _, _}, _} -> use_of_available(op) != :other end)
+
+    {results, {more_effects, state}} =
+      Enum.map_reduce(latent, {%{effects | latent: %{}}, state}, fn latent, {effects, state} ->
+        {more, result, state} = instantiate_latent(state, latent, [given, captured])
+        {result, {Effects.join(effects, more), state}}
+      end)
+
+    uses =
+      for {{op, head, _}, _} <- used do
+        calls_captured? =
+          use_of_available(op) == :anything and head == Value.param(@captured) and not created?
+
+        # All that is captured is called anyway.
+        if calls_captured?, do: :nothing, else: use_of_available(op)
+      end
+
+    called = Enum.map(uses, &called_available(state.beam, &1, available(closure)))
+
+    {%{
+       closure
+       | callable: Enum.reduce(called, closure.callable, &MapSet.union/2),
+         given: MapSet.union(closure.given, Value.capabilities({:values, [value | results]})),
+         effects: Effects.join(closure.effects, more_effects)
+     }, state}
   end
 
   # What is known about the available functions: those in streams are called by enumerating these,
@@ -670,32 +687,39 @@ defmodule Ineffective.Call do
 
   @doc """
   Computes the summary of `{:reach, id}`: calling a function with nothing known about its arguments
-  and captured variables. Parameter 0 stands for all of them.
+  and captured variables. Parameter #{@given} stands for the former, #{@captured} for the latter.
 
-  The value is everything the function returns or passes on. Of the latent effects, only two matter
-  in general: whether the function calls something it is given, and whether it enumerates it.
+  The value is everything the function returns or passes on.
   """
   @spec reach_summary(t, Ineffective.Core.id()) :: outcome
   def reach_summary(state, {_, _, arity} = id) do
-    {effects, value, state} =
-      invoke(state, id, List.duplicate(Value.opaque([{:param, 0}]), arity))
+    captures = with(%{captures: count} <- Beam.function(state.beam, id), do: count) || 0
+
+    args =
+      List.duplicate(Value.opaque([{:param, @captured}]), captures) ++
+        List.duplicate(Value.opaque([{:param, @given}]), arity - captures)
+
+    {effects, value, state} = invoke(state, id, args)
 
     passed_on = for {_key, {args, _origin}} <- effects.latent, arg <- args, do: arg
-    found = {:values, [value | passed_on]} |> Value.capabilities() |> MapSet.delete({:param, 0})
+
+    found =
+      {:values, [value | passed_on]}
+      |> Value.capabilities()
+      |> MapSet.difference(MapSet.new([{:param, @given}, {:param, @captured}]))
 
     latent =
-      for {{op, _, _} = key, {args, origin}} <- effects.latent, reduce: %{} do
-        latent ->
-          case use_of_available(op) do
-            :anything -> Map.put(latent, @calls_available, {[], origin})
-            :known -> Map.put(latent, @enumerates_available, {[], origin})
-            :nothing -> latent
-            :other -> Map.put(latent, key, {Enum.map(args, &Value.widen/1), origin})
-          end
+      for {{op, head, _} = key, {args, origin}} <- effects.latent, into: %{} do
+        if use_of_available(op) == :other,
+          do: {key, {Enum.map(args, &Value.widen/1), origin}},
+          else: {{op, used(head), []}, {[], origin}}
       end
 
     {%{effects | latent: latent}, Value.opaque(found), state}
   end
+
+  # Results of what is captured or given may be anything.
+  defp used(head), do: if(head == Value.param(@captured), do: head, else: Value.param(@given))
 
   defp use_of_available(op) when op in [:apply, :reach], do: :anything
   defp use_of_available(:reach_known), do: :known
@@ -789,9 +813,33 @@ defmodule Ineffective.Call do
 
         {{:callbacks, _} = op, [module | _]} ->
           run(state, op, [module])
+
+        {:supervisor, [module, arg | _]} ->
+          {effects, result, state} = run(state, {:remote, :init}, [module, arg])
+          # `{:ok, {flags, children}}`
+          children = Value.follow(result, [:head, {:elem, 1}, {:elem, 1}])
+          {more_effects, value, state} = start_child(state, children)
+          {Effects.join(effects, more_effects), value, state}
+
+        {:child, [spec | _]} ->
+          start_child(state, spec)
+
+        # Also accepts a module, alone or with an argument, which has a function for this.
+        {:any_child, [spec | _]} ->
+          supervisor = Value.atom(Supervisor)
+          args = [supervisor, spec, Value.from_term([])]
+          {effects, child, state} = run(state, {:remote, :child_spec}, args)
+          {more_effects, value, state} = start_child(state, Value.join(spec, child))
+          {Effects.join(effects, more_effects), value, state}
       end
 
     {isolate(effects, where), value, state}
+  end
+
+  # The specification of a child is a map, or a tuple with the function in the same place.
+  defp start_child(state, spec) do
+    start = Value.join(Value.project(spec, {:key, :start}), Value.project(spec, {:elem, 1}))
+    run(state, :apply_mfa, for(i <- 0..2, do: Value.project(start, {:elem, i})))
   end
 
   # Exceptions do not leave the process they are raised in.
@@ -856,7 +904,7 @@ defmodule Ineffective.Call do
 
       {effects, state} =
         Enum.reduce(summary.effects.latent, {labels, state}, fn latent, {effects, state} ->
-          {more, state} = instantiate_latent(state, latent, args)
+          {more, _value, state} = instantiate_latent(state, latent, args)
           {Effects.join(effects, more), state}
         end)
 
@@ -874,8 +922,8 @@ defmodule Ineffective.Call do
       Enum.map_reduce([head | op_args], state, &substitute(&1, args, %{}, &2))
 
     head = if op in [:reach, :reach_known], do: Value.widen(head), else: head
-    {effects, _value, state} = run(state, op, [head | op_args])
-    {trace(effects, origin, handled), state}
+    {effects, value, state} = run(state, op, [head | op_args])
+    {trace(effects, origin, handled), value, state}
   end
 
   ## Substitution
@@ -957,6 +1005,19 @@ defmodule Ineffective.Call do
       Value.map_payload(key, payload, state, &substitute(&1, args, recursive, &2))
 
     {%{key => payload}, state}
+  end
+
+  @doc "Passes a value to `call`, and then its result, any number of times."
+  @spec fold(t, Value.t(), (Value.t(), t -> outcome)) :: outcome
+  def fold(state, value, call) do
+    next = fn value, state ->
+      {_effects, value, state} = call.(value, state)
+      {value, state}
+    end
+
+    {value, state} = fixpoint(next, value, @max_unfold, state)
+    {effects, _value, state} = call.(value, state)
+    {effects, value, state}
   end
 
   defp fixpoint(call, previous, steps, state) do
