@@ -1,0 +1,172 @@
+defmodule Ineffective.Beam do
+  @moduledoc """
+  Gives access to compiled modules in the code path, without loading them.
+
+  Modules are read once and kept in an ETS table owned by the calling process. They are stored in
+  small pieces, as every lookup copies what it returns.
+  """
+
+  alias Ineffective.Core
+
+  @enforce_keys [:table, :index, :standard]
+  defstruct [:table, :index, :standard]
+
+  @type t :: %__MODULE__{
+          table: :ets.table(),
+          index: %{module => charlist | binary},
+          standard: MapSet.t(module)
+        }
+
+  # Functions of a protocol that do not dispatch on their first argument.
+  @protocol_meta [
+    :__protocol__,
+    :__info__,
+    :__deriving__,
+    :behaviour_info,
+    :impl_for,
+    :impl_for!,
+    :module_info
+  ]
+
+  @doc """
+  Indexes all modules in the code path.
+
+  `modules` are additional modules given as `{name, binary}`, which take precedence.
+  """
+  @spec new([{module, binary}]) :: t
+  def new(modules \\ []) do
+    files =
+      for path <- Enum.reverse(:code.get_path() ++ [preloaded_path()]),
+          {:ok, files} <- [:file.list_dir(path)],
+          file <- files,
+          :filename.extension(file) == ~c".beam" do
+        {file |> :filename.rootname() |> List.to_atom(), :filename.join(path, file)}
+      end
+
+    roots = [:code.lib_dir(), :filename.dirname(:code.lib_dir(:elixir))]
+
+    standard =
+      for {module, file} <- files, Enum.any?(roots, &List.starts_with?(file, &1)), do: module
+
+    %__MODULE__{
+      table: :ets.new(__MODULE__, [:private]),
+      index: Map.merge(Map.new(files), Map.new(modules)),
+      standard: MapSet.new(standard)
+    }
+  end
+
+  @doc "Frees all memory."
+  def delete(beam), do: :ets.delete(beam.table)
+
+  # `erlang`, `prim_file` and others are part of the emulator and not in the code path.
+  defp preloaded_path, do: :filename.join(:code.lib_dir(:erts), ~c"ebin")
+
+  @doc "Whether a module exists."
+  def exists?(beam, module), do: is_map_key(beam.index, module)
+
+  @doc "Whether a module is part of Elixir or OTP."
+  def standard?(beam, module), do: module in beam.standard
+
+  @doc "Whether a module exists and has debug info."
+  def readable?(beam, module) do
+    memoize(beam, {:readable, module}, fn ->
+      case beam.index do
+        %{^module => file} -> read(beam, module, file)
+        %{} -> false
+      end
+    end)
+  end
+
+  @doc "A function in the intermediate language, or `nil`."
+  @spec function(t, Core.id()) :: Core.function_ir() | nil
+  def function(beam, {module, _, _} = id), do: lookup(beam, module, {:function, id}, nil)
+
+  @doc "Whether a function is defined."
+  def function?(beam, {module, _, _} = id),
+    do: readable?(beam, module) and :ets.member(beam.table, {:function, id})
+
+  @doc "The exported functions of a module."
+  @spec exports(t, module) :: [{atom, arity}]
+  def exports(beam, module), do: lookup(beam, module, {:exports, module}, [])
+
+  @doc "Whether a function is exported."
+  def exported?(beam, {module, _, _} = id),
+    do: readable?(beam, module) and :ets.member(beam.table, {:export, id})
+
+  @doc "The attributes of a module in the abstract format, such as types and specs."
+  def forms(beam, module), do: lookup(beam, module, {:forms, module}, [])
+
+  @doc "Whether calling the function dispatches on the type of its first argument."
+  def protocol_function?(beam, {module, name, arity}) do
+    arity > 0 and name not in @protocol_meta and
+      lookup(beam, module, {:protocol, module}, nil) != nil
+  end
+
+  @doc "Whether a protocol uses the implementation for `Any` if there is no other."
+  def fallback_to_any?(beam, protocol),
+    do: lookup(beam, protocol, {:protocol, protocol}, [])[:fallback_to_any] == true
+
+  @doc "All implementations of a protocol, as modules."
+  @spec implementations(t, module) :: [module]
+  def implementations(beam, protocol) do
+    memoize(beam, {:implementations, protocol}, fn ->
+      prefix = "#{protocol}."
+
+      modules =
+        for {module, file} <- beam.index,
+            String.starts_with?(Atom.to_string(module), prefix),
+            {:ok, {_, attributes: attributes}} <- [:beam_lib.chunks(file, [:attributes])],
+            attributes[:__impl__][:protocol] == protocol,
+            do: module
+
+      Enum.sort(modules)
+    end)
+  end
+
+  @doc "Returns the result of a function, calling it only once per key."
+  def memoize(beam, key, fun) do
+    case :ets.lookup(beam.table, key) do
+      [{_, result}] ->
+        result
+
+      [] ->
+        result = fun.()
+        :ets.insert(beam.table, {key, result})
+        result
+    end
+  end
+
+  defp lookup(beam, module, key, default) do
+    with true <- readable?(beam, module),
+         [{_, value}] <- :ets.lookup(beam.table, key) do
+      value
+    else
+      _ -> default
+    end
+  end
+
+  defp read(beam, module, file) do
+    with {:ok, {_, chunks}} <- :beam_lib.chunks(file, [:debug_info, :exports, :attributes]),
+         {:debug_info_v1, backend, data} when data != :none <- chunks[:debug_info],
+         {:ok, core} <- backend.debug_info(:core_v1, module, data, []),
+         {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
+      attributes = for form when elem(form, 0) == :attribute <- forms, do: form
+      functions = for {id, function} <- Core.lower(core), do: {{:function, id}, function}
+      exports = for {name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}
+      :ets.insert(beam.table, functions)
+      :ets.insert(beam.table, exports)
+
+      :ets.insert(beam.table, [
+        {{:exports, module}, chunks[:exports]},
+        {{:forms, module}, attributes}
+      ])
+
+      with [_ | _] = protocol <- chunks[:attributes][:__protocol__],
+           do: :ets.insert(beam.table, {{:protocol, module}, protocol})
+
+      true
+    else
+      _ -> false
+    end
+  end
+end

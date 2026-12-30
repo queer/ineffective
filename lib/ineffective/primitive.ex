@@ -1,0 +1,297 @@
+defmodule Ineffective.Primitive do
+  @moduledoc """
+  Built-in functions with a precise abstract implementation.
+
+  The functions here pass on parts of their arguments, or call them. For other built-in functions
+  the general treatment of `Ineffective.Trusted` functions is sufficient.
+  """
+
+  alias Ineffective.{Beam, Call, Effects, Value}
+
+  @pure [
+    {:erlang, :++, 2},
+    {:erlang, :append, 2},
+    {:erlang, :hd, 1},
+    {:erlang, :tl, 1},
+    {:erlang, :element, 2},
+    {:erlang, :setelement, 3},
+    {:erlang, :tuple_to_list, 1},
+    {:erlang, :map_get, 2},
+    {:erlang, :make_fun, 3},
+    {:erlang, :get_module_info, 1},
+    {:erlang, :get_module_info, 2},
+    {:lists, :reverse, 2},
+    {:lists, :keyfind, 3},
+    {:maps, :find, 2},
+    {:maps, :from_list, 1},
+    {:maps, :get, 2},
+    {:maps, :iterator, 1},
+    {:maps, :iterator, 2},
+    {:maps, :keys, 1},
+    {:maps, :merge, 2},
+    {:maps, :next, 1},
+    {:maps, :put, 3},
+    {:maps, :remove, 2},
+    {:maps, :take, 2},
+    {:maps, :to_list, 1},
+    {:maps, :update, 3},
+    {:maps, :values, 1}
+  ]
+
+  @effectful [
+    {:erlang, :apply, 2},
+    {:erlang, :apply, 3},
+    {:erlang, :error, 1},
+    {:erlang, :error, 2},
+    {:erlang, :error, 3},
+    {:erlang, :exit, 1},
+    {:erlang, :raise, 3},
+    {:erlang, :throw, 1},
+    {Kernel, :struct, 2},
+    {Kernel, :struct!, 2},
+    # Reads a field written as `x.y`, for which `x` may also be a module.
+    {:elixir_erl_pass, :no_parens_remote, 2}
+  ]
+
+  @primitives MapSet.new(@pure ++ @effectful)
+
+  def primitive?(id), do: id in @primitives
+
+  @spec call(Call.t(), Ineffective.Core.id(), [Value.t()]) :: Call.outcome()
+  def call(state, {module, name, _}, args) when {module, name, length(args)} in @pure,
+    do: {Effects.none(), pure(module, name, args), state}
+
+  def call(state, {:erlang, :apply, 3}, args), do: Call.run(state, :apply_mfa, args)
+
+  def call(state, {:erlang, :apply, 2}, [fun, args]) do
+    # The arity is taken from the list if it is known, and from the function otherwise.
+    Enum.reduce(args, {Effects.none(), Value.none(), state}, fn alternative,
+                                                                {effects, value, state} ->
+      {more_effects, more_value, state} = apply_list(state, fun, alternative)
+      {Effects.join(effects, more_effects), Value.join(value, more_value), state}
+    end)
+  end
+
+  def call(state, {:erlang, :error, _} = id, _args), do: failure(state, id, [:raise])
+  def call(state, {:erlang, :exit, 1} = id, _args), do: failure(state, id, [:exit])
+  def call(state, {:erlang, :throw, 1} = id, _args), do: failure(state, id, [:throw])
+
+  def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
+    do: failure(state, id, raised(class, reason))
+
+  # `module.function` without parentheses is deprecated for modules in variables. It is supported
+  # if the module is known, but not reported as unknown otherwise: any access to a field would be.
+  def call(state, {:elixir_erl_pass, :no_parens_remote, 2}, [module, name]) do
+    modules = Map.filter(module, &(match?({{:atom, _}, []}, &1) and module?(state, &1)))
+    {effects, value, state} = Call.run(state, :apply_mfa, [modules, name, Value.items([])])
+    {effects, Value.tuple([Value.atom(:ok), value]), state}
+  end
+
+  # The implementation in `Kernel` accepts modules and structs, and calls itself with the latter.
+  def call(state, {Kernel, _, 2}, [module_or_struct, fields]) do
+    {atoms, structs} = Map.split_with(module_or_struct, &match?({{:atom, _}, _}, &1))
+    {effects, new, state} = Call.run(state, {:remote, :__struct__}, [atoms])
+    {unknown_effects, unknown, state} = unknown_struct(state, structs)
+
+    value =
+      [new, unknown, structs]
+      |> Value.join()
+      |> Value.put_key(:any, Value.join(Value.elements(fields), Value.project(fields, :any)))
+
+    {Effects.join(effects, unknown_effects), value, state}
+  end
+
+  defp unknown_struct(state, value),
+    do: Call.run(state, {:remote, :__struct__}, [Map.reject(value, &match?({:map, _}, &1))])
+
+  defp module?(state, {{:atom, atom}, []}), do: Beam.exists?(state.beam, atom)
+
+  defp failure(state, id, labels), do: {Call.labels(labels, id), Value.none(), state}
+
+  @doc """
+  The labels for raising an exception with a class and reason.
+
+  Raising a caught exception again has the label `{:rethrow, name}`, see `Ineffective.Eval`.
+  """
+  def raised(class, reason) do
+    classes = for {{:atom, atom}, _} <- class, do: atom
+    rethrown = for {{:caught, name, class}, _} <- reason, classes == [class], do: {:rethrow, name}
+    labels = for {:atom, atom} <- Map.keys(class), label = exception(atom), do: label
+
+    cond do
+      rethrown != [] -> rethrown
+      labels != [] -> labels
+      true -> Effects.exceptions()
+    end
+  end
+
+  defp exception(:error), do: :raise
+  defp exception(class) when class in [:throw, :exit], do: class
+  defp exception(_other), do: nil
+
+  defp apply_list(state, fun, {:list, {:items, items}}),
+    do: Call.run(state, :apply, [fun | items])
+
+  defp apply_list(state, fun, {key, payload}) do
+    list = %{key => payload}
+
+    if Enum.all?(fun, &match?({{:fun, _}, _}, &1)) do
+      Enum.reduce(fun, {Effects.none(), Value.none(), state}, fn {{:fun, id} = key, captured},
+                                                                 {effects, value, state} ->
+        args = List.duplicate(Value.elements(list), elem(id, 2) - length(captured))
+        {more_effects, more_value, state} = Call.run(state, :apply, [%{key => captured} | args])
+        {Effects.join(effects, more_effects), Value.join(value, more_value), state}
+      end)
+    else
+      # Neither is known. Whatever is called can only use what it is given.
+      Call.run(state, :apply, [Value.widen(fun), list])
+    end
+  end
+
+  ## Functions without effects
+
+  defp pure(:erlang, name, [left, right]) when name in [:++, :append], do: append(left, right)
+  defp pure(:erlang, :hd, [list]), do: Value.project(list, :head)
+  defp pure(:erlang, :tl, [list]), do: Value.project(list, :tail)
+  defp pure(:erlang, :element, [_index, tuple]), do: Value.project(tuple, :any)
+
+  defp pure(:erlang, :setelement, [_index, tuple, new]) do
+    Enum.reduce(tuple, Value.none(), fn
+      {{:tuple, _}, elements}, acc ->
+        elements |> Enum.map(&Value.join(&1, new)) |> Value.tuple() |> Value.join(acc)
+
+      {key, payload}, acc ->
+        Value.widen(%{key => payload}) |> Value.join(Value.widen(new)) |> Value.join(acc)
+    end)
+  end
+
+  defp pure(:erlang, :tuple_to_list, [tuple]) do
+    Enum.reduce(tuple, Value.none(), fn
+      {{:tuple, _}, elements}, acc -> Value.join(Value.items(elements), acc)
+      {key, payload}, acc -> Value.join(Value.list(Value.project(%{key => payload}, :any)), acc)
+    end)
+  end
+
+  defp pure(:erlang, :make_fun, [module, name, _arity]) do
+    # Only written as `&module.name/arity` with a variable, or in Erlang.
+    if module == Value.none() or name == Value.none(),
+      do: Value.none(),
+      else: Value.opaque([:dynamic])
+  end
+
+  defp pure(:erlang, :get_module_info, _args), do: Value.opaque()
+
+  defp pure(:erlang, :map_get, [key, map]), do: get(map, key)
+  defp pure(:lists, :reverse, [list, tail]), do: list |> reverse() |> append(tail)
+
+  defp pure(:lists, :keyfind, [_key, _index, list]),
+    do: Value.join(Value.elements(list), Value.atom(false))
+
+  defp pure(:maps, :get, [key, map]), do: get(map, key)
+
+  defp pure(:maps, :find, [key, map]),
+    do: Value.join(Value.tuple([Value.atom(:ok), get(map, key)]), Value.atom(:error))
+
+  defp pure(:maps, :put, [key, value, map]) do
+    selector = selector(key)
+    value = if selector == :any, do: Value.join(key, value), else: value
+    Value.put_key(map, selector, value)
+  end
+
+  defp pure(:maps, :update, args), do: pure(:maps, :put, args)
+
+  # Fields may be absent, so those of the second map do not replace those of the first one.
+  defp pure(:maps, :merge, [left, right]) do
+    case {left, right} do
+      {%{map: {fields1, other1}}, %{map: {fields2, other2}}}
+      when map_size(left) == 1 and map_size(right) == 1 ->
+        fields =
+          Map.merge(fields1, fields2, fn _key, value1, value2 -> Value.join(value1, value2) end)
+
+        fields =
+          Map.new(fields, fn {key, value} -> {key, join_other(key, value, [other1, other2])} end)
+
+        Value.map(fields, Value.join(other1, other2))
+
+      _ ->
+        Value.join(
+          Value.put_key(left, :any, Value.project(right, :any)),
+          Value.put_key(right, :any, Value.project(left, :any))
+        )
+    end
+  end
+
+  defp pure(:maps, :remove, [_key, map]), do: map
+
+  defp pure(:maps, :take, [key, map]),
+    do: Value.join(Value.tuple([get(map, key), map]), Value.atom(:error))
+
+  defp pure(:maps, :keys, [map]), do: Value.list(keys(map))
+  defp pure(:maps, :values, [map]), do: Value.list(values(map))
+  defp pure(:maps, :to_list, [map]), do: Value.list(Value.tuple([keys(map), values(map)]))
+
+  # An iterator is represented by the list of its pairs.
+  defp pure(:maps, :iterator, [map | _order]), do: pure(:maps, :to_list, [map])
+
+  defp pure(:maps, :next, [iterator]) do
+    pair = Value.elements(iterator)
+    [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
+    Value.join(Value.tuple([key, value, iterator]), Value.atom(:none))
+  end
+
+  defp pure(:maps, :from_list, [list]) do
+    pair = Value.elements(list)
+    [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
+    Value.map(%{}, Value.join(key, value))
+  end
+
+  defp append(left, right) do
+    case left do
+      %{list: {:items, items}} when map_size(left) == 1 -> List.foldr(items, right, &Value.cons/2)
+      %{} -> Value.join(right, Value.cons(Value.elements(left), right))
+    end
+  end
+
+  defp reverse(%{list: {:items, items}} = list) when map_size(list) == 1,
+    do: Value.items(Enum.reverse(items))
+
+  defp reverse(list), do: Value.list(Value.elements(list))
+
+  defp get(map, key), do: Value.project(map, selector(key))
+
+  @doc "The selector for a key which is an abstract value."
+  def selector(key) do
+    case Map.keys(key) do
+      [{:atom, atom}] -> {:key, atom}
+      _ -> :any
+    end
+  end
+
+  defp join_other(:__struct__, value, _others), do: value
+  defp join_other(_key, value, others), do: Value.join([value | others])
+
+  defp keys(map) do
+    Enum.reduce(map, Value.none(), fn
+      {:map, {fields, other}}, acc ->
+        fields
+        |> Map.keys()
+        |> Enum.map(&Value.from_term/1)
+        |> Value.join()
+        |> Value.join(other)
+        |> Value.join(acc)
+
+      {key, payload}, acc ->
+        Value.join(Value.project(%{key => payload}, :any), acc)
+    end)
+  end
+
+  defp values(map) do
+    Enum.reduce(map, Value.none(), fn
+      {:map, {fields, other}}, acc ->
+        fields |> Map.values() |> Value.join() |> Value.join(other) |> Value.join(acc)
+
+      {key, payload}, acc ->
+        Value.join(Value.project(%{key => payload}, :any), acc)
+    end)
+  end
+end

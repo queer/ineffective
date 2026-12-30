@@ -1,0 +1,587 @@
+defmodule Ineffective.Value do
+  @moduledoc """
+  Abstract values: what is known at compile time about a runtime value.
+
+  Effects of dynamic calls depend on values, so inference tracks the parts of them that can
+  influence a call: functions, atoms (which may name modules) and the structures holding them.
+
+  A value is a map of *alternatives*, and the empty map is "no value" (the expression never
+  returns). Each alternative has a key and a payload. Joining two values merges the payloads of
+  equal keys, so a value holds at most one tuple per size, one closure per `fn`, and so on.
+
+      {:atom, atom}            => []
+      {:kind, kind}            => []                     any value of a primitive kind
+      {:kind, :data}           => []                     anything without functions, see
+                                                         `Ineffective.Call`
+      {:tuple, size}           => [value]
+      :list                    => {:items, [value]}      a proper list of known length
+                                | {:many, element, improper_tail}
+      :map                     => {%{key => value}, other}
+      {:fun, id}               => [captured value]
+      :opaque                  => MapSet of capabilities
+      {:caught, name, class}   => []                     an exception, or a part of it
+      {:sym, root, path}       => [value]                see below
+      {:rec, key, path}        => []                     see below
+
+  ## Symbolic values
+
+  A function is analysed once, for all possible arguments. Its parameters are symbols, and so is
+  everything derived from them. `{:sym, {:param, 0}, [:head]}` is an element of the list given as
+  first argument. `{:sym, {:result, op, head}, path}` is the result of a call that cannot be
+  resolved yet, because it depends on the symbol `head`; its payload are the other arguments.
+
+  ## Recursive values
+
+  Folds produce values which contain themselves: the accumulator passed to a callback may be the
+  result of that callback. `{:rec, key, path}` refers back to the enclosing alternative with that
+  key, which keeps such values finite without losing precision.
+
+  ## Capabilities
+
+  When a value gets too large it is widened to an *opaque* one. This forgets its structure, but
+  not which functions can be reached through it. These are its capabilities:
+
+      {:fun, id}      a function
+      {:struct, name} a struct, whose protocol implementations may be called
+      {:param, index} whatever can be reached through a parameter
+      :dynamic        anything
+
+  Code cannot call a function it has no access to. Calling an opaque value can thus only have the
+  effects of its capabilities and those of the arguments, which makes widening safe.
+  """
+
+  @type t :: map
+  @type selector :: {:elem, non_neg_integer} | {:key, term} | :head | :tail | :any | :deep
+  @type capability ::
+          {:fun, Ineffective.Core.id()} | {:struct, module} | {:param, non_neg_integer} | :dynamic
+
+  # Limits for `normalize/1`. They bound the domain, and with it inference time. Raising them
+  # improves precision; no value affects soundness.
+  @max_depth 5
+  @max_size 80
+  @max_atoms 24
+  @max_symbols 12
+  @max_path 4
+  @max_items 12
+  @max_fields 48
+
+  ## Construction
+
+  def none, do: %{}
+  def atom(atom) when is_atom(atom), do: %{{:atom, atom} => []}
+  def boolean, do: %{{:atom, true} => [], {:atom, false} => []}
+  def kind(kind), do: %{{:kind, kind} => []}
+  def tuple(elements), do: %{{:tuple, length(elements)} => elements}
+  def items(elements), do: %{list: {:items, elements}}
+  def list(element), do: %{list: {:many, element, none()}}
+  def map(fields, other \\ %{}), do: %{map: {fields, other}}
+  def fun(id, captured \\ []), do: collapse({:fun, id}, captured)
+  def param(index), do: %{{:sym, {:param, index}, []} => []}
+  def opaque(capabilities \\ []), do: %{opaque: MapSet.new(capabilities)}
+  def result(op, head, args), do: collapse({:sym, {:result, op, head}, []}, args)
+
+  @doc "A list cell."
+  def cons(head, tail) when tail == %{}, do: if(head == %{}, do: none(), else: items([head]))
+
+  def cons(head, tail) do
+    {lists, rest} = Map.split(tail, [:list])
+
+    list =
+      case lists do
+        %{list: {:items, items}} when length(items) < @max_items ->
+          items([head | items])
+
+        %{list: {:items, items}} ->
+          list(join([head | items]))
+
+        %{list: {:many, element, improper}} ->
+          %{list: {:many, join(head, element), improper}}
+
+        %{} ->
+          none()
+      end
+
+    if rest == %{},
+      do: list,
+      else: join(list, %{list: {:many, join(head, elements(rest)), rest}})
+  end
+
+  @doc "The abstract value of a literal."
+  def from_term(term) when is_atom(term), do: atom(term)
+  def from_term(term) when is_integer(term), do: kind(:integer)
+  def from_term(term) when is_float(term), do: kind(:float)
+  def from_term(term) when is_bitstring(term), do: kind(:bitstring)
+  def from_term([]), do: items([])
+
+  def from_term([head | tail]) do
+    cons(from_term(head), from_term(tail))
+  end
+
+  def from_term(term) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.map(&from_term/1) |> tuple()
+
+  def from_term(term) when is_map(term),
+    do: map(:maps.map(fn _key, value -> from_term(value) end, term))
+
+  def from_term(term) when is_function(term) do
+    {:module, module} = Function.info(term, :module)
+    {:name, name} = Function.info(term, :name)
+    {:arity, arity} = Function.info(term, :arity)
+    fun({module, name, arity})
+  end
+
+  # Other terms cannot be written as literals, except for references in OTP 28+ and later.
+  def from_term(_term), do: opaque()
+
+  ## Join
+
+  def join(values), do: Enum.reduce(values, none(), &join/2)
+
+  def join({:values, left}, {:values, right}), do: {:values, zip_join(left, right)}
+  def join({:values, _} = values, none) when none == %{}, do: values
+  def join(none, {:values, _} = values) when none == %{}, do: values
+  def join(left, right) when left == right or right == %{}, do: left
+  def join(left, right) when left == %{}, do: right
+  def join(left, right), do: Map.merge(left, right, &join_payload/3)
+
+  defp join_payload(:list, {:items, left}, {:items, right}) when length(left) == length(right),
+    do: {:items, zip_join(left, right)}
+
+  defp join_payload(:list, left, right) do
+    {element1, improper1} = many(left)
+    {element2, improper2} = many(right)
+    {:many, join(element1, element2), join(improper1, improper2)}
+  end
+
+  defp join_payload(:map, {fields1, other1}, {fields2, other2}) do
+    fields =
+      for key <- Map.keys(Map.merge(fields1, fields2)), into: %{} do
+        {key, join(field(fields1, key, other1), field(fields2, key, other2))}
+      end
+
+    {fields, join(other1, other2)}
+  end
+
+  defp join_payload(:opaque, left, right), do: MapSet.union(left, right)
+  defp join_payload(_key, left, right), do: zip_join(left, right)
+
+  # The type of a struct decides which code is called, so its absence must be remembered.
+  defp field(fields, :__struct__, other) when other == %{} do
+    case fields do
+      %{__struct__: struct} when struct != %{} -> struct
+      %{} -> atom(nil)
+    end
+  end
+
+  defp field(fields, key, other), do: Map.get(fields, key, other)
+
+  defp zip_join(left, right), do: Enum.zip_with(left, right, &join/2)
+
+  defp many({:items, items}), do: {join(items), none()}
+  defp many({:many, element, improper}), do: {element, improper}
+
+  ## Projection
+
+  @doc """
+  Selects a part of a value.
+
+  `:any` selects all keys and values of a map or all elements of a tuple. Selecting `:tail` gives
+  the list itself if its length is unknown. Parts that do not exist are no value.
+  """
+  @spec project(t, selector) :: t
+  def project(value, selector),
+    do: value |> Enum.map(&project_alternative(&1, selector)) |> join()
+
+  defp project_alternative({{:sym, root, path}, args}, selector),
+    do: %{{:sym, root, extend(path, selector)} => args}
+
+  defp project_alternative({{:rec, key, path}, []}, selector),
+    do: %{{:rec, key, extend(path, selector)} => []}
+
+  defp project_alternative({:opaque, capabilities}, _selector), do: opaque(capabilities)
+
+  defp project_alternative({{:kind, :data}, []}, _selector), do: kind(:data)
+
+  defp project_alternative({{:tuple, _}, elements}, {:elem, index}),
+    do: Enum.at(elements, index, none())
+
+  defp project_alternative({{:tuple, _}, elements}, :any), do: join(elements)
+  defp project_alternative({:list, {:items, [head | _]}}, :head), do: head
+  defp project_alternative({:list, {:items, [_ | tail]}}, :tail), do: items(tail)
+  defp project_alternative({:list, {:many, element, _}}, :head), do: element
+
+  defp project_alternative({:list, {:many, _, improper}} = list, :tail),
+    do: join(Map.new([list]), improper)
+
+  defp project_alternative({:map, {fields, other}}, {:key, key}), do: Map.get(fields, key, other)
+
+  defp project_alternative({:map, {fields, other}}, :any),
+    do:
+      Enum.reduce(fields, other, fn {key, value}, acc ->
+        from_term(key) |> join(value) |> join(acc)
+      end)
+
+  defp project_alternative(_alternative, _selector), do: none()
+
+  # Paths are stored in reverse. Unlike in a concrete list, the elements of a symbolic one are not
+  # told apart: in a path, `:head` is any element and `:tail` any remaining list. Functions walking
+  # recursive data would select ever deeper parts, so repeated selectors are replaced by `:deep`.
+  defp extend([:deep], _selector), do: [:deep]
+  defp extend(_path, :deep), do: [:deep]
+  defp extend([:tail | _] = path, :tail), do: path
+  defp extend([:tail | path], :head), do: extend(path, :head)
+
+  defp extend(path, selector) do
+    if selector in path or length(path) == @max_path, do: [:deep], else: [selector | path]
+  end
+
+  @doc "Selects the part of a value described by the path of a symbolic value."
+  def follow(value, path), do: List.foldr(path, value, &follow_selector/2)
+
+  defp follow_selector(:head, value), do: elements(value)
+  defp follow_selector(:tail, value), do: value |> project(:tail) |> all_tails()
+  defp follow_selector(:deep, value), do: deep(value)
+  defp follow_selector(selector, value), do: project(value, selector)
+
+  defp all_tails(%{list: {:items, [_ | _] = items}} = value),
+    do: %{value | list: {:many, join(items), none()}}
+
+  defp all_tails(value), do: value
+
+  # Everything that can be selected from a value, including itself.
+  defp deep(value) do
+    for {key, payload} <- value, reduce: none() do
+      result -> key |> deep_parts(payload) |> join() |> join(result)
+    end
+  end
+
+  defp deep_parts({:sym, root, path}, args), do: [%{{:sym, root, extend(path, :deep)} => args}]
+  defp deep_parts({:rec, key, path}, []), do: [%{{:rec, key, extend(path, :deep)} => []}]
+
+  defp deep_parts(:map, {fields, other} = payload) do
+    keys = Enum.map(Map.keys(fields), &from_term/1)
+    [%{map: payload} | Enum.map([other | keys ++ Map.values(fields)], &deep/1)]
+  end
+
+  # Captured variables cannot be selected.
+  defp deep_parts({:fun, _} = key, captured), do: [%{key => captured}]
+
+  defp deep_parts(key, payload) do
+    {_, parts} = map_payload(key, payload, [], &{&1, [deep(&1) | &2]})
+    [%{key => payload} | parts]
+  end
+
+  @doc "The join of all list elements."
+  def elements(value),
+    do: join(project(value, :head), value |> project(:tail) |> all_tails() |> project(:head))
+
+  @doc "Stores `new` under a key of a map. `:any` stands for an unknown key."
+  def put_key(value, key, new) do
+    {maps, rest} = Map.split(value, [:map])
+
+    updated =
+      case {maps, key} do
+        {%{map: {fields, other}}, {:key, key}} -> map(Map.put(fields, key, new), other)
+        {%{map: {fields, other}}, :any} -> map(put_any(fields, new), join(other, new))
+        {%{}, _} -> none()
+      end
+
+    if rest == %{}, do: updated, else: join(updated, put_unknown(rest, key, new))
+  end
+
+  # A map is assumed to be a struct only if the key `:__struct__` is written out somewhere.
+  # Otherwise, any map with computed keys could be one.
+  defp put_any(fields, new) do
+    Map.new(fields, fn
+      {:__struct__, struct} -> {:__struct__, struct}
+      {key, value} -> {key, join(value, new)}
+    end)
+  end
+
+  # The fields of `value` are unknown, but updating one of them does not change its type.
+  defp put_unknown(value, key, new) do
+    fields = %{__struct__: project(value, {:key, :__struct__})}
+    other = project(value, :any)
+
+    case key do
+      {:key, key} -> map(Map.put(fields, key, new), other)
+      :any -> map(fields, join(other, new))
+    end
+  end
+
+  ## Capabilities
+
+  @doc "All capabilities reachable through a value."
+  @spec capabilities(t | {:values, [t]}) :: MapSet.t(capability)
+  def capabilities(value), do: capabilities(value, %{})
+
+  # `binders` holds functions computing the capabilities of enclosing recursive alternatives. They
+  # are rarely needed, but costly.
+  defp capabilities({:values, values}, binders), do: union(values, binders)
+
+  defp capabilities(value, binders) do
+    for alternative <- value, reduce: MapSet.new() do
+      acc -> unite(alternative_capabilities(alternative, binders), acc)
+    end
+  end
+
+  defp alternative_capabilities({key, payload}, binders) do
+    case {key, payload} do
+      {{:tuple, _}, elements} ->
+        union(elements, binders)
+
+      {:list, {:items, items}} ->
+        union(items, binders)
+
+      {:list, {:many, element, improper}} ->
+        union([element, improper], binders)
+
+      {:map, {fields, other}} ->
+        types = fields |> Map.get(:__struct__, none()) |> Map.delete({:atom, nil})
+        structs = for {:atom, name} <- Map.keys(types), into: MapSet.new(), do: {:struct, name}
+        [other | Map.values(fields)] |> union(binders) |> MapSet.union(structs)
+
+      {{:fun, id} = key, captured} ->
+        MapSet.put(union(captured, Map.put_new(binders, key, &MapSet.new/0)), {:fun, id})
+
+      {:opaque, capabilities} ->
+        capabilities
+
+      {{:sym, {:param, _} = param, _}, []} ->
+        MapSet.new([param])
+
+      # Everything returned by a function counts as reachable through it. The same is assumed for
+      # data and the implementations of its protocols, and for callbacks which are assumed to be pure.
+      {{:sym, {:result, op, head}, _}, args}
+      when op == :apply or elem(op, 0) in [:dispatch, :dispatch_struct, :callback] ->
+        union([head | args], binders)
+
+      # The callee is only known by name, so nothing is known about what it returns.
+      {{:sym, {:result, _, _}, _}, _args} ->
+        MapSet.new([:dynamic])
+
+      {{:rec, key, _}, []} ->
+        Map.get(binders, key, &MapSet.new/0).()
+
+      _ ->
+        MapSet.new()
+    end
+  end
+
+  defp union(values, binders) do
+    for value <- values, reduce: MapSet.new() do
+      acc -> unite(capabilities(value, binders), acc)
+    end
+  end
+
+  # Most values have no capabilities at all, which makes this worthwhile.
+  defp unite(left, right) do
+    cond do
+      MapSet.size(left) == 0 -> right
+      MapSet.size(right) == 0 -> left
+      true -> MapSet.union(left, right)
+    end
+  end
+
+  @doc "Forgets everything but the capabilities."
+  def widen(value), do: opaque(capabilities(value))
+
+  ## Normalization
+
+  # Creates an alternative that may contain itself. Inner occurrences of `key` are merged into
+  # the outer one and replaced by a reference to it.
+  defp collapse(key, args) do
+    {args, hoisted} = Enum.map_reduce(args, [], &extract(&1, key, %{}, &2))
+    args = Enum.reduce(hoisted, args, &zip_join/2)
+    %{key => args}
+  end
+
+  # Returns the value without occurrences of `key`, and the payloads of these occurrences.
+  # `between` holds the capabilities of recursive alternatives between the two. A payload moved
+  # out of them must not refer to them anymore.
+  defp extract(value, key, between, hoisted) do
+    Enum.reduce(value, {none(), hoisted}, fn {inner, payload}, {result, hoisted} ->
+      case occurrence(inner, key) do
+        {:ok, path} ->
+          payload = Enum.map(payload, &unbind(&1, between))
+          {join(result, %{{:rec, key, path} => []}), [payload | hoisted]}
+
+        :error ->
+          between =
+            if binder?(inner),
+              do: bind(between, inner, payload),
+              else: between
+
+          {payload, hoisted} =
+            map_payload(inner, payload, hoisted, &extract(&1, key, between, &2))
+
+          {join(result, %{inner => payload}), hoisted}
+      end
+    end)
+  end
+
+  defp occurrence({:sym, root, path}, {:sym, root, []}), do: {:ok, path}
+  defp occurrence(key, key), do: {:ok, []}
+  defp occurrence(_inner, _key), do: :error
+
+  defp binder?({:fun, _}), do: true
+  defp binder?({:sym, {:result, _, _}, _}), do: true
+  defp binder?(_key), do: false
+
+  defp bind(binders, key, payload) do
+    Map.put(binders, binder_key(key), fn -> alternative_capabilities({key, payload}, binders) end)
+  end
+
+  defp binder_key({:sym, root, _path}), do: {:sym, root, []}
+  defp binder_key(key), do: key
+
+  defp unbind(value, between) when between == %{}, do: value
+
+  defp unbind(value, between) do
+    for {key, payload} <- value, reduce: none() do
+      result ->
+        case key do
+          {:rec, binder, _} when is_map_key(between, binder) ->
+            join(result, opaque(between[binder].()))
+
+          _ ->
+            {payload, _} = map_payload(key, payload, nil, &{unbind(&1, between), &2})
+            join(result, %{key => payload})
+        end
+    end
+  end
+
+  @doc "Maps the values inside of an alternative, threading an accumulator."
+  def map_payload(:list, {:items, items}, acc, fun) do
+    {items, acc} = Enum.map_reduce(items, acc, fun)
+    {{:items, items}, acc}
+  end
+
+  def map_payload(:list, {:many, element, improper}, acc, fun) do
+    {element, acc} = fun.(element, acc)
+    {improper, acc} = fun.(improper, acc)
+    {{:many, element, improper}, acc}
+  end
+
+  def map_payload(:map, {fields, other}, acc, fun) do
+    {fields, acc} =
+      Enum.map_reduce(fields, acc, fn {key, value}, acc ->
+        {value, acc} = fun.(value, acc)
+        {{key, value}, acc}
+      end)
+
+    {other, acc} = fun.(other, acc)
+    {{Map.new(fields), other}, acc}
+  end
+
+  def map_payload(:opaque, capabilities, acc, _fun), do: {capabilities, acc}
+  def map_payload(_key, values, acc, fun), do: Enum.map_reduce(values, acc, fun)
+
+  @doc "Bounds the size of a value by widening its deepest parts."
+  def normalize(value, depth \\ @max_depth)
+
+  def normalize({:values, values}, depth),
+    do: {:values, Enum.map(values, &normalize(&1, depth))}
+
+  def normalize(value, depth) do
+    limited = limit(value, depth, %{})
+    if depth == 1 or size(limited) <= @max_size, do: limited, else: normalize(value, depth - 1)
+  end
+
+  defp limit(value, depth, binders) do
+    value =
+      value
+      |> limit_width(&match?({{:atom, _}, _}, &1), @max_atoms, fn _ -> kind(:atom) end)
+      |> limit_width(&match?({{:sym, _, _}, _}, &1), @max_symbols, &merge_symbols/1)
+
+    limited =
+      for {key, payload} <- value, reduce: none() do
+        result -> join(result, limit_alternative(key, payload, depth, binders))
+      end
+
+    absorb(limited, binders)
+  end
+
+  # Removes alternatives that are covered by a more general one. Without this, joining a widened
+  # value with its previous parts would undo the widening, and inference might not terminate.
+  defp absorb(value, _binders) when map_size(value) <= 1, do: value
+
+  defp absorb(value, binders) do
+    Map.reject(value, fn
+      {{:atom, _}, _} -> is_map_key(value, {:kind, :atom})
+      {{:sym, _, [:deep]}, _} -> false
+      {{:sym, root, _}, _} -> is_map_key(value, {:sym, root, [:deep]})
+      {key, payload} -> covered_by_opaque?(value, key, payload, binders)
+    end)
+  end
+
+  defp covered_by_opaque?(%{opaque: capabilities}, key, payload, binders) when key != :opaque do
+    compound?(key) and
+      MapSet.subset?(alternative_capabilities({key, payload}, binders), capabilities)
+  end
+
+  defp covered_by_opaque?(_value, _key, _payload, _binders), do: false
+
+  defp compound?(key), do: key in [:list, :map] or elem(key, 0) in [:tuple, :fun]
+
+  @doc "Drops the paths of symbolic values, which leaves at most one for every root."
+  def merge_symbols(symbols) do
+    for {{:sym, root, _path}, args} <- symbols, reduce: none() do
+      result -> join(result, %{{:sym, root, [:deep]} => args})
+    end
+  end
+
+  defp limit_width(value, _match?, max, _widen) when map_size(value) <= max, do: value
+
+  defp limit_width(value, match?, max, widen) do
+    {matching, rest} = Map.split_with(value, match?)
+    if map_size(matching) > max, do: join(rest, widen.(matching)), else: value
+  end
+
+  defp limit_alternative(key, payload, depth, binders) do
+    alternative = %{key => payload}
+
+    cond do
+      flat?(key, payload) ->
+        alternative
+
+      depth <= head_depth(key) or wide?(key, payload) ->
+        opaque(capabilities(alternative, binders))
+
+      true ->
+        binders =
+          if binder?(key),
+            do: bind(binders, key, payload),
+            else: binders
+
+        {payload, _} = map_payload(key, payload, nil, &{limit(&1, depth - 1, binders), &2})
+        %{key => payload}
+    end
+  end
+
+  defp flat?(:list, {:items, []}), do: true
+  defp flat?(:list, _), do: false
+  defp flat?(:map, {fields, other}), do: fields == %{} and other == %{}
+  defp flat?(:opaque, _), do: true
+  defp flat?({:sym, {:result, _, _}, _}, _), do: false
+  defp flat?(_key, payload), do: payload == []
+
+  defp wide?(:map, {fields, _}), do: map_size(fields) > @max_fields
+  defp wide?({:tuple, size}, _), do: size > @max_fields
+  defp wide?(_key, _payload), do: false
+
+  defp size(value) do
+    Enum.reduce(value, 0, fn {key, payload}, total ->
+      {_, total} = map_payload(key, payload, total + 1 + head_size(key), &{&1, &2 + size(&1)})
+      total
+    end)
+  end
+
+  defp head_depth({:sym, {:result, _, head}, _}),
+    do: 1 + (head |> Map.keys() |> Enum.map(&head_depth/1) |> Enum.max())
+
+  defp head_depth(_key), do: 0
+
+  defp head_size({:sym, {:result, _, head}, _}), do: size(head)
+  defp head_size(_key), do: 0
+end

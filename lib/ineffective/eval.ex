@@ -1,0 +1,400 @@
+defmodule Ineffective.Eval do
+  @moduledoc """
+  Evaluates the body of a function, yielding its summary.
+
+  This is an abstract interpreter for the language described in `Ineffective.Core`: it computes
+  the abstract value of every expression, considers all clauses that may match, and collects the
+  effects of all calls.
+  """
+
+  alias Ineffective.{Beam, Call, Effects, Primitive, Trusted, Value}
+
+  @doc "Computes the summary of a function, given the summaries in `call_state`."
+  @spec summary(Call.t(), Ineffective.Core.function_ir()) :: Call.outcome()
+  def summary(call_state, %{params: params, body: body}) do
+    env = params |> Enum.with_index(fn name, index -> {name, Value.param(index)} end) |> Map.new()
+    {value, state} = eval(body, env, %{call: call_state, effects: Effects.none()})
+    {Effects.release_rethrown(state.effects), value, state.call}
+  end
+
+  defp eval({:value, value}, _env, state), do: {value, state}
+  defp eval({:var, name}, env, state), do: {Map.fetch!(env, name), state}
+  defp eval(:crash, _env, state), do: {Value.none(), state}
+
+  defp eval({:values, exprs}, env, state) do
+    {values, state} = eval_all(exprs, env, state)
+    {{:values, values}, state}
+  end
+
+  defp eval({:tuple, exprs}, env, state) do
+    {values, state} = eval_all(exprs, env, state)
+    {Value.tuple(values), state}
+  end
+
+  defp eval({:cons, head, tail}, env, state) do
+    {head, state} = eval(head, env, state)
+    {tail, state} = eval(tail, env, state)
+    {Value.cons(head, tail), state}
+  end
+
+  defp eval({:map, base, pairs}, env, state) do
+    {base, state} = if base, do: eval(base, env, state), else: {Value.map(%{}), state}
+
+    Enum.reduce(pairs, {base, state}, fn {key, expr}, {map, state} ->
+      {value, state} = eval(expr, env, state)
+
+      case key do
+        {:const, term} ->
+          {Value.put_key(map, {:key, term}, value), state}
+
+        {:expr, key} ->
+          {key, state} = eval(key, env, state)
+
+          case Primitive.selector(key) do
+            :any -> {Value.put_key(map, :any, Value.join(key, value)), state}
+            selector -> {Value.put_key(map, selector, value), state}
+          end
+      end
+    end)
+  end
+
+  defp eval({:record, exprs}, env, state) do
+    {values, state} = eval_all(exprs, env, state)
+    {Value.widen({:values, values}), state}
+  end
+
+  defp eval({:binary, exprs}, env, state) do
+    {_values, state} = eval_all(exprs, env, state)
+    {Value.kind(:bitstring), state}
+  end
+
+  defp eval({:fun, id, captures}, env, state),
+    do: {Value.fun(id, Enum.map(captures, &Map.fetch!(env, &1))), state}
+
+  defp eval({:let, names, expr, body}, env, state) do
+    {value, state} = eval(expr, env, state)
+    eval(body, bind(env, names, value), state)
+  end
+
+  defp eval({:seq, expr, body}, env, state) do
+    {_value, state} = eval(expr, env, state)
+    eval(body, env, state)
+  end
+
+  defp eval({:case, expr, clauses}, env, state) do
+    {value, state} = eval(expr, env, state)
+    subjects = with {:values, values} <- value, do: values, else: (value -> [value])
+    clauses(clauses, subjects, env, Value.none(), state)
+  end
+
+  defp eval({:element, index, expr}, env, state) do
+    {value, state} = eval(expr, env, state)
+    {Value.project(value, {:elem, index}), state}
+  end
+
+  defp eval({:apply, site, fun, args}, env, state) do
+    {fun, state} = eval(fun, env, state)
+    {args, state} = eval_all(args, env, state)
+    run(state, site, :apply, [fun | args])
+  end
+
+  defp eval({:call, site, ir, name, args}, env, state) do
+    {module, state} = eval(ir, env, state)
+    {name, state} = eval(name, env, state)
+    {args, state} = eval_all(args, env, state)
+
+    case {Map.keys(module), Map.keys(name)} do
+      {[{:atom, module}], [{:atom, name}]} ->
+        cond do
+          Trusted.deprecation_warning?(module, name) and standard?(state) ->
+            {Value.atom(:ok), state}
+
+          # Written out, unlike an atom that got here as data.
+          match?({:value, _}, ir) ->
+            state |> outcome(site, Call.remote(state.call, module, name, args))
+
+          true ->
+            run(state, site, {:remote, name}, [Value.atom(module) | args])
+        end
+
+      {_, [{:atom, name}]} ->
+        # `raise module, message` calls `module.exception(message)`.
+        pure? =
+          match?({:exception, [_]}, {name, args}) or
+            Trusted.assumes_pure_callbacks?(state.call.module)
+
+        kind = if pure?, do: :callback, else: :remote
+        run(state, site, {kind, name}, [module | args])
+
+      _ ->
+        run(state, site, :apply_mfa, [module, name, Value.items(args)])
+    end
+  end
+
+  defp eval({:primop, site, name, args}, env, state) do
+    {args, state} = eval_all(args, env, state)
+    primop(state, site, name, args)
+  end
+
+  defp eval({:try, expr, names, body, handler_names, handler}, env, state) do
+    {value, tried, state} = isolated(expr, env, state)
+
+    # Any expression can fail, for example by not matching. Such failures can be handled, but they
+    # are no effects themselves.
+    classes =
+      [error: true] ++
+        for {class, label} <- [throw: :throw, exit: :exit],
+            Effects.may_raise?(tried, label),
+            do: {class, true}
+
+    {handled_value, handled, uncaught, state} =
+      handle(Keyword.keys(classes), handler_names, handler, env, state)
+
+    caught =
+      for {class, label} <- [error: :raise, throw: :throw, exit: :exit],
+          class not in uncaught,
+          do: label
+
+    state = add(state, Effects.join(Effects.handle(tried, caught), handled))
+    {value, state} = eval(body, bind(env, names, value), state)
+    {Value.join(value, handled_value), state}
+  end
+
+  defp eval({:catch, expr}, env, state) do
+    {value, effects, state} = isolated(expr, env, state)
+    state = add(state, Effects.handle(effects, Effects.exceptions()))
+    {Value.join(value, Value.opaque([:dynamic])), state}
+  end
+
+  defp standard?(%{call: call}), do: Beam.standard?(call.beam, call.module)
+
+  defp eval_all(exprs, env, state), do: Enum.map_reduce(exprs, state, &eval(&1, env, &2))
+
+  defp bind(env, [name], value) do
+    value = with {:values, [value]} <- value, do: value
+    Map.put(env, name, value)
+  end
+
+  defp bind(env, names, {:values, values}), do: names |> Enum.zip(values) |> Enum.into(env)
+  defp bind(env, names, _none), do: Enum.into(names, env, &{&1, Value.none()})
+
+  defp add(state, effects), do: %{state | effects: Effects.join(state.effects, effects)}
+
+  defp run(state, site, op, args), do: outcome(state, site, Call.run(state.call, op, args))
+
+  defp outcome(state, site, {effects, value, call}),
+    do: {value, add(%{state | call: call}, Call.locate(effects, site))}
+
+  # Evaluates an expression without adding its effects to those of the function.
+  defp isolated(expr, env, state) do
+    {value, inner} = eval(expr, env, %{state | effects: Effects.none()})
+    {value, inner.effects, %{state | call: inner.call}}
+  end
+
+  ## Exceptions
+
+  # Handlers match on the class of an exception, and raise it again if no clause matches. They are
+  # evaluated once per class to find out for which ones this can happen.
+  defp handle(classes, names, handler, env, state) do
+    [class_name, reason_name | rest] = names
+
+    for class <- classes, reduce: {Value.none(), Effects.none(), [], state} do
+      {value, effects, uncaught, state} ->
+        caught = %{{:caught, reason_name, class} => []}
+        env = Map.put(env, class_name, Value.atom(class))
+        env = Map.put(env, reason_name, Value.join(caught, Value.opaque([:dynamic])))
+        env = for name <- rest, into: env, do: {name, caught}
+
+        {more_value, more_effects, state} = isolated(handler, env, state)
+
+        {rethrown?, more_effects} = Effects.pop_label(more_effects, {:rethrow, reason_name})
+        uncaught = if rethrown?, do: [class | uncaught], else: uncaught
+        {Value.join(value, more_value), Effects.join(effects, more_effects), uncaught, state}
+    end
+  end
+
+  defp primop(state, _site, :match_fail, _args), do: {Value.none(), state}
+
+  defp primop(state, site, :raise, [stacktrace, _reason]) do
+    labels =
+      case for {:caught, name, _class} <- Map.keys(stacktrace), do: {:rethrow, name} do
+        [] -> Effects.exceptions()
+        labels -> labels
+      end
+
+    {Value.none(), add_labels(state, site, labels, :reraise)}
+  end
+
+  defp primop(state, site, :raw_raise, [class, reason, _stacktrace]),
+    do: {Value.none(), add_labels(state, site, Primitive.raised(class, reason), :reraise)}
+
+  defp primop(state, _site, :build_stacktrace, _args), do: {Value.opaque(), state}
+
+  defp primop(state, site, :recv_peek_message, _args) do
+    state = add_labels(state, site, [:message], :receive)
+    {{:values, [Value.boolean(), Value.opaque([:dynamic])]}, state}
+  end
+
+  defp primop(state, site, :recv_wait_timeout, _args),
+    do: {Value.boolean(), add_labels(state, site, [:message], :receive)}
+
+  defp primop(state, site, name, _args) when name in [:recv_next, :remove_message],
+    do: {Value.atom(:ok), add_labels(state, site, [:message], :receive)}
+
+  defp primop(state, _site, :bs_init_writable, _args), do: {Value.kind(:bitstring), state}
+
+  # For example, `nif_start` marks the start of a function that is replaced by native code.
+  defp primop(state, site, name, _args),
+    do: {Value.opaque([:dynamic]), add_labels(state, site, [:dynamic], {:unknown, name})}
+
+  defp add_labels(state, site, labels, callee),
+    do: Enum.reduce(labels, state, &add(&2, Effects.label(&1, [{site, callee}])))
+
+  ## Pattern matching
+
+  defp clauses([], _subjects, _env, result, state), do: {result, state}
+
+  defp clauses([{patterns, always?, body} | rest], subjects, env, result, state) do
+    case match_all(patterns, subjects, env) do
+      :no ->
+        clauses(rest, subjects, env, result, state)
+
+      {certainty, clause_env} ->
+        {value, state} = eval(body, clause_env, state)
+        result = Value.join(result, value)
+
+        cond do
+          not always? -> clauses(rest, subjects, env, result, state)
+          certainty == :yes -> {result, state}
+          true -> clauses(rest, exclude(patterns, subjects), env, result, state)
+        end
+    end
+  end
+
+  # An atom matched by a clause without a guard cannot reach the following ones.
+  defp exclude([{:const, atom}], [subject]) when is_atom(atom),
+    do: [Map.delete(subject, {:atom, atom})]
+
+  defp exclude(_patterns, subjects), do: subjects
+
+  # The certainty is `:yes` if the pattern matches all values described by the subject.
+  defp match_all(patterns, subjects, env) when length(patterns) == length(subjects) do
+    patterns
+    |> Enum.zip(subjects)
+    |> Enum.reduce_while({:yes, env}, fn {pattern, subject}, {certainty, env} ->
+      case match(pattern, subject, env) do
+        :no -> {:halt, :no}
+        {:yes, env} -> {:cont, {certainty, env}}
+        {:maybe, env} -> {:cont, {:maybe, env}}
+      end
+    end)
+  end
+
+  # The subject has several values, but does not return.
+  defp match_all(_patterns, _subjects, _env), do: :no
+
+  defp match({:var, name}, subject, env), do: {:yes, Map.put(env, name, subject)}
+
+  defp match({:alias, name, pattern}, subject, env),
+    do: match(pattern, subject, Map.put(env, name, subject))
+
+  defp match({:const, atom}, subject, env) when is_atom(atom),
+    do: match_alternatives(subject, env, &(&1 == {:atom, atom}), &(&1 == {:kind, :atom}))
+
+  defp match({:const, []}, subject, env) do
+    case subject do
+      %{list: {:items, []}} when map_size(subject) == 1 -> {:yes, env}
+      %{list: {:items, [_ | _]}} when map_size(subject) == 1 -> :no
+      %{} -> match_alternatives(subject, env, fn _ -> false end, &(&1 == :list))
+    end
+  end
+
+  defp match({:const, term}, subject, env) do
+    kinds = Map.keys(Value.from_term(term))
+    match_alternatives(subject, env, fn _ -> false end, &(&1 in kinds))
+  end
+
+  defp match({:tuple, patterns}, subject, env) do
+    key = {:tuple, length(patterns)}
+
+    with {certainty, env} <- match_alternatives(subject, env, &(&1 == key), fn _ -> false end) do
+      elements =
+        for index <- 0..(length(patterns) - 1)//1, do: Value.project(subject, {:elem, index})
+
+      match_parts(patterns, elements, env, certainty)
+    end
+  end
+
+  defp match({:cons, head, tail}, subject, env) do
+    case subject do
+      %{list: {:items, []}} when map_size(subject) == 1 ->
+        :no
+
+      %{} ->
+        certainty =
+          if match?(%{list: {:items, [_ | _]}}, subject) and map_size(subject) == 1,
+            do: :yes,
+            else: :maybe
+
+        with {_, env} <- match_alternatives(subject, env, fn _ -> false end, &(&1 == :list)) do
+          parts = [Value.project(subject, :head), Value.project(subject, :tail)]
+          match_parts([head, tail], parts, env, certainty)
+        end
+    end
+  end
+
+  defp match({:map, pairs}, subject, env) do
+    with {_, env} <- match_alternatives(subject, env, fn _ -> false end, &(&1 == :map)) do
+      {patterns, values} =
+        pairs
+        |> Enum.map(fn
+          {{:const, key}, pattern} -> {pattern, Value.project(subject, {:key, key})}
+          {:unknown, pattern} -> {pattern, Value.project(subject, :any)}
+        end)
+        |> Enum.unzip()
+
+      # A field without a value does not exist.
+      if Enum.any?(values, &(&1 == %{})),
+        do: :no,
+        else: match_parts(patterns, values, env, :maybe)
+    end
+  end
+
+  defp match({:binary, names}, subject, env) do
+    part = Value.join([Value.kind(:integer), Value.kind(:float), Value.kind(:bitstring)])
+
+    with {_, env} <-
+           match_alternatives(subject, env, fn _ -> false end, &(&1 == {:kind, :bitstring})),
+         do: {:maybe, Enum.into(names, env, &{&1, part})}
+  end
+
+  defp match({:record, names}, subject, env) do
+    part = Value.widen(subject)
+    {:maybe, Enum.into(names, env, &{&1, part})}
+  end
+
+  defp match_parts(patterns, values, env, certainty) do
+    case match_all(patterns, values, env) do
+      {:yes, env} -> {certainty, env}
+      other -> with {:maybe, env} <- other, do: {:maybe, env}
+    end
+  end
+
+  # Matches if there is an alternative that does. Those with an unknown structure
+  # always might.
+  defp match_alternatives(subject, env, certain?, possible?) do
+    keys = Map.keys(subject)
+
+    cond do
+      keys != [] and Enum.all?(keys, certain?) -> {:yes, env}
+      Enum.any?(keys, &(certain?.(&1) or possible?.(&1) or unknown?(&1))) -> {:maybe, env}
+      true -> :no
+    end
+  end
+
+  defp unknown?(:opaque), do: true
+  defp unknown?({:kind, :data}), do: true
+  defp unknown?({:sym, _, _}), do: true
+  defp unknown?({:rec, _, _}), do: true
+  defp unknown?(_key), do: false
+end

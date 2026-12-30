@@ -1,0 +1,783 @@
+defmodule Ineffective.Call do
+  @moduledoc """
+  Resolves calls.
+
+  Every call has an operation and a list of arguments, the first of which decides what is called:
+
+      :apply                    [fun | args]           fun.(args)
+      {:remote, name}           [module | args]        module.name(args)
+      {:callback, name}         [module | args]        the same, but unknown modules are pure
+      :apply_mfa                [module, name, list]   apply(module, name, list)
+      {:apply_name, module}     [name, list]           the same, with a known module
+      {:dispatch, protocol, f}  [term | args]          protocol.f(term, args)
+      {:dispatch_struct, protocol, f}  [struct_name | all_args]
+      {:callbacks, behaviour}   [module]               any callback of a module
+      :reach                    [opaque]               any function reachable through a value
+
+  The first argument is processed one alternative at a time. Where it is known, the call is
+  resolved. Where it depends on a parameter, the call becomes a latent effect with a symbolic
+  result, to be run again once `invoke/3` replaces the parameter by an actual argument. This is
+  how a single summary of a function serves all of its callers.
+
+  ## State
+
+  All functions take and return a state, which collects what the evaluated function depends on.
+  Everything else about it is read-only. In particular, summaries do not change while a function is
+  evaluated; see `Ineffective.Solver`.
+  """
+
+  alias Ineffective.{Beam, Effects, Primitive, Spec, Trusted, Value}
+
+  defstruct [
+    :beam,
+    :summaries,
+    # The module of the evaluated function.
+    :module,
+    assumed: %{},
+    depends: MapSet.new(),
+    # Outcomes of resolved calls, calls being resolved, and preliminary ones to start from.
+    memo: %{},
+    active: %{},
+    partial: %{},
+    # The active calls that were reentered, and whether an outcome has changed since they were used.
+    reentered: MapSet.new(),
+    unstable?: false,
+    widen?: false,
+    runs: 0,
+    depth: 0
+  ]
+
+  @type t :: %__MODULE__{}
+  @type summary :: %{effects: Effects.t(), value: Value.t()}
+  @type outcome :: {Effects.t(), Value.t(), t}
+
+  # How many calls passed as arguments may be nested while resolving a single call.
+  @max_depth 12
+
+  # How often a function may be called by itself, by means of callbacks, before its arguments are
+  # simplified.
+  @max_nested 2
+
+  # The same happens after this many calls in a single function.
+  @max_runs 100
+
+  # How many different values one kind of latent effect may depend on, and how many latent effects
+  # there may be in total.
+  @max_latent 8
+  @max_latent_total 32
+
+  # How often a recursive value is unfolded before it is widened.
+  @max_unfold 8
+
+  # The site of a call is only known to its caller, which fills it in with `locate/2`.
+  @here :here
+
+  @doc "Sets the site of the outermost call in the origins of effects."
+  def locate(effects, site) do
+    Effects.map_origins(effects, fn
+      [{@here, callee} | rest] -> [{site, callee} | rest]
+      origin -> origin
+    end)
+  end
+
+  @doc """
+  Runs an operation.
+
+  A callback may lead back to a call that is being resolved. Such calls are solved as a fixpoint:
+  the call reentered first is repeated, using the outcomes so far, until nothing changes anymore.
+  """
+  @spec run(t, Effects.op(), [Value.t()]) :: outcome
+  def run(state, op, args) do
+    key = {op, simplify(state, op, args)}
+
+    case state do
+      %{memo: %{^key => {effects, value}}} ->
+        {effects, value, state}
+
+      %{active: %{^key => {effects, value}}} ->
+        {effects, value, update_in(state.reentered, &MapSet.put(&1, key))}
+
+      %{} ->
+        previous = Map.get(state.partial, key, {Effects.none(), Value.none()})
+        {effects, value, finished} = run(state, key, previous, @max_unfold)
+        {effects, value, %{finished | widen?: state.widen?}}
+    end
+  end
+
+  # Arguments may get larger with every nested call of the same function. Simplifying them makes the
+  # calls equal at some point.
+  defp simplify(state, op, [head | _] = args) do
+    nested =
+      Enum.count(state.active, fn {{active_op, [active_head | _]}, _} ->
+        active_op == op and Enum.any?(head, fn {key, _} -> is_map_key(active_head, key) end)
+      end)
+
+    if nested < @max_nested and state.runs < @max_runs,
+      do: args,
+      else: Enum.map(args, &Value.normalize(&1, 1))
+  end
+
+  defp run(state, {op, [head | args]} = key, previous, steps) do
+    state = %{state | widen?: state.widen? or steps <= 0}
+
+    started = %{
+      state
+      | active: Map.put(state.active, key, previous),
+        runs: state.runs + 1,
+        reentered: MapSet.new(),
+        unstable?: false
+    }
+
+    {effects, value, finished} =
+      each(started, head, fn alternative, state -> resolve(state, op, alternative, args) end)
+
+    outcome = extend(previous, {effects, value}, state.widen?)
+    unstable? = finished.unstable? or (key in finished.reentered and outcome != previous)
+    outer = MapSet.delete(finished.reentered, key)
+
+    if unstable? and MapSet.size(outer) == 0 do
+      # Everything remembered since `started` relied on preliminary outcomes.
+      partial = Map.put(finished.partial, key, outcome)
+      state = %{state | partial: partial, depends: finished.depends, runs: finished.runs}
+      run(state, key, outcome, steps - 1)
+    else
+      {effects, value} = outcome
+
+      # If this call depends on an outer one, that one takes care of repeating it.
+      {effects, value,
+       %{
+         finished
+         | active: state.active,
+           reentered: MapSet.union(state.reentered, outer),
+           unstable?: state.unstable? or unstable?,
+           memo: Map.put(finished.memo, key, outcome),
+           partial: Map.put(finished.partial, key, outcome)
+       }}
+    end
+  end
+
+  defp extend({previous_effects, previous_value}, {effects, value}, widen?) do
+    value = previous_value |> Value.join(value) |> Value.normalize()
+    {Effects.join(previous_effects, effects), if(widen?, do: Value.widen(value), else: value)}
+  end
+
+  # Runs `fun` for all elements and joins the outcomes.
+  defp each(state, enumerable, fun) do
+    Enum.reduce(enumerable, {Effects.none(), Value.none(), state}, fn element,
+                                                                      {effects, value, state} ->
+      {more_effects, more_value, state} = fun.(element, state)
+      {Effects.join(effects, more_effects), Value.join(value, more_value), state}
+    end)
+  end
+
+  defp nothing(state), do: {Effects.none(), Value.none(), state}
+
+  @doc "The outcome of a call nothing is known about."
+  def unknown(state, reason) do
+    {Effects.label(:dynamic, [{@here, {:unknown, reason}}]), Value.opaque([:dynamic]), state}
+  end
+
+  # An operation on a symbolic value stays latent.
+  defp resolve(state, op, {{:sym, _, _}, _} = alternative, args) do
+    head = Map.new([alternative])
+    args = Enum.map(args, &Value.normalize/1)
+    effects = Effects.latent(op, head, args, [{@here, {:latent, op}}])
+    {effects, symbolic_result(state, op, head, args), state}
+  end
+
+  # Caught exceptions also have an opaque alternative. This one only serves to recognize them.
+  defp resolve(state, _op, {{:caught, _, _}, _}, _args), do: nothing(state)
+
+  defp resolve(state, {:dispatch, protocol, name}, {{:kind, :data}, []}, args),
+    do: dispatch_any(state, protocol, name, [Value.kind(:data) | args])
+
+  defp resolve(state, {:dispatch_struct, protocol, name}, {{:kind, :data}, []}, args),
+    do: dispatch_any(state, protocol, name, args)
+
+  # Assumed not to happen, but whatever follows is still of interest.
+  defp resolve(state, _op, {{:kind, :data}, []}, _args),
+    do: {Effects.none(), Value.kind(:data), state}
+
+  defp resolve(state, :apply, {{:fun, id} = key, captured}, args) do
+    # The function may be captured by itself.
+    recursive = %{key => %{key => captured}}
+    {captured, state} = Enum.map_reduce(captured, state, &substitute(&1, [], recursive, &2))
+
+    if elem(id, 2) == length(captured) + length(args),
+      do: invoke(state, id, captured ++ args),
+      else: nothing(state)
+  end
+
+  defp resolve(state, :apply, {:opaque, capabilities}, args),
+    do: reach(state, MapSet.union(capabilities, Value.capabilities({:values, args})))
+
+  defp resolve(state, :reach, {:opaque, capabilities}, _args), do: reach(state, capabilities)
+
+  defp resolve(state, {:remote, name}, {{:atom, module}, []}, args) do
+    if data?(state, module),
+      do: nothing(state),
+      else: remote(state, module, name, args)
+  end
+
+  defp resolve(state, {:remote, name}, alternative, args),
+    do: unknown_module(state, alternative, {:remote, name, length(args)})
+
+  # See `Ineffective.Trusted.assumes_pure_callbacks?/1`.
+  defp resolve(state, {:callback, _}, {key, _}, args) when key in [:opaque, {:kind, :atom}],
+    do: {Effects.none(), Value.widen({:values, args}), state}
+
+  defp resolve(state, {:callback, name}, {key, payload}, args),
+    do: run(state, {:remote, name}, [%{key => payload} | args])
+
+  defp resolve(state, :apply_mfa, {{:atom, module}, []}, args),
+    do: run(state, {:apply_name, module}, args)
+
+  defp resolve(state, :apply_mfa, alternative, _args),
+    do: unknown_module(state, alternative, :apply)
+
+  defp resolve(state, {:apply_name, module}, {{:atom, name}, []}, [args]),
+    do: apply_list(state, module, name, args)
+
+  defp resolve(state, {:apply_name, _module} = op, alternative, _args),
+    do: unknown_module(state, alternative, op)
+
+  defp resolve(state, {:dispatch, protocol, name}, alternative, args) do
+    all_args = [Map.new([alternative]) | args]
+
+    case alternative do
+      {:map, {%{__struct__: struct}, _}} when struct != %{} ->
+        run(state, {:dispatch_struct, protocol, name}, [struct | all_args])
+
+      {:opaque, _} ->
+        dispatch_any(state, protocol, name, all_args)
+
+      _ ->
+        dispatch(state, protocol, type(alternative), name, all_args)
+    end
+  end
+
+  # `Value.join/2` uses `nil` for maps that are no structs.
+  defp resolve(state, {:dispatch_struct, protocol, name}, {{:atom, nil}, []}, args),
+    do: dispatch(state, protocol, Map, name, args)
+
+  defp resolve(state, {:dispatch_struct, protocol, name}, {{:atom, struct}, []}, args),
+    do: dispatch(state, protocol, struct, name, args)
+
+  defp resolve(state, {:dispatch_struct, protocol, name}, alternative, args)
+       when elem(alternative, 0) in [:opaque, {:kind, :atom}],
+       do: dispatch_any(state, protocol, name, args)
+
+  # Not a struct name. This is a map which happens to have such a field, and cannot dispatch.
+  defp resolve(state, {:dispatch_struct, _, _}, _alternative, _args), do: nothing(state)
+
+  defp resolve(state, {:callbacks, behaviour}, {{:atom, module}, []}, _args) do
+    if Beam.readable?(state.beam, module) do
+      callbacks =
+        for {name, arity} <- callbacks(behaviour, Beam.exports(state.beam, module)),
+            do: {module, name, arity}
+
+      # They are called with messages and the state of the process, which could be anything.
+      each(state, callbacks, fn {_, _, arity} = id, state ->
+        invoke(state, id, List.duplicate(Value.opaque([:dynamic]), arity))
+      end)
+    else
+      unknown(state, {:module, module})
+    end
+  end
+
+  defp resolve(state, {:callbacks, _} = op, alternative, _args),
+    do: unknown_module(state, alternative, op)
+
+  # Calling something else fails.
+  defp resolve(state, _op, _alternative, _args), do: nothing(state)
+
+  # `String.Chars.to_string/1` returns a string, no matter for what.
+  defp symbolic_result(state, {:dispatch, protocol, name} = op, head, args) do
+    with true <- Beam.standard?(state.beam, protocol),
+         {:ok, value} <- Spec.primitive_result(state.beam, {protocol, name, length(args) + 1}) do
+      value
+    else
+      _ -> Value.result(op, head, args)
+    end
+  end
+
+  defp symbolic_result(_state, op, head, args), do: Value.result(op, head, args)
+
+  defp callbacks(:gen, exports),
+    do: Enum.uniq(callbacks(:gen_server, exports) ++ callbacks(:gen_statem, exports))
+
+  # The states of a state machine may be functions with three arguments.
+  defp callbacks(:gen_statem, exports) do
+    callbacks = :gen_statem.behaviour_info(:callbacks)
+
+    if {:callback_mode, 0} in exports,
+      do: Enum.filter(exports, &(&1 in callbacks or elem(&1, 1) == 3)),
+      else: []
+  end
+
+  defp callbacks(behaviour, exports),
+    do: Enum.filter(exports, &(&1 in behaviour.behaviour_info(:callbacks)))
+
+  defp unknown_module(state, {key, _}, reason) when key in [:opaque, {:kind, :atom}],
+    do: unknown(state, reason)
+
+  defp unknown_module(state, _alternative, _reason), do: nothing(state)
+
+  defp apply_list(state, module, name, args) do
+    each(state, args, fn
+      {:list, {:items, items}}, state ->
+        remote(state, module, name, items)
+
+      {key, _} = alternative, state when key in [:list, :opaque] or elem(key, 0) == :sym ->
+        # The number of arguments is unknown, so consider all functions with that name.
+        element = Value.elements(Map.new([alternative]))
+
+        if Beam.readable?(state.beam, module) do
+          arities = for {^name, arity} <- Beam.exports(state.beam, module), do: arity
+          each(state, arities, &remote(&2, module, name, List.duplicate(element, &1)))
+        else
+          unknown(state, {:module, module})
+        end
+
+      _alternative, state ->
+        nothing(state)
+    end)
+  end
+
+  # Atoms like `:name` are usually data. If there is no such module, calling it can only fail. An
+  # alias is different: it names a module, which may be missing for other reasons.
+  defp data?(state, atom) do
+    not (Beam.exists?(state.beam, atom) or
+           Enum.any?(state.assumed, fn {key, _} -> key == atom or match?({^atom, _, _}, key) end) or
+           String.starts_with?(Atom.to_string(atom), "Elixir."))
+  end
+
+  @doc "Calls a function given by its name."
+  @spec remote(t, module, atom, [Value.t()]) :: outcome
+  def remote(state, module, name, args) do
+    id = {module, name, length(args)}
+
+    cond do
+      Trusted.not_module?(module) ->
+        nothing(state)
+
+      declared?(state, id) ->
+        invoke(state, id, args)
+
+      not Beam.readable?(state.beam, module) ->
+        unknown(state, {:module, module})
+
+      not Beam.exported?(state.beam, id) ->
+        if Beam.exported?(state.beam, {module, :"$handle_undefined_function", 2}),
+          do: unknown(state, id),
+          else: nothing(state)
+
+      Beam.protocol_function?(state.beam, id) ->
+        run(state, {:dispatch, module, name}, args)
+
+      true ->
+        invoke(state, id, args)
+    end
+  end
+
+  defp declared?(state, id),
+    do: assumed(state, id) != nil or Primitive.primitive?(id) or Trusted.get(id) != nil
+
+  defp assumed(state, {module, _, _} = id), do: state.assumed[id] || state.assumed[module]
+
+  ## Protocols
+
+  @kinds %{
+    atom: Atom,
+    integer: Integer,
+    float: Float,
+    bitstring: BitString,
+    pid: PID,
+    port: Port,
+    reference: Reference
+  }
+
+  defp type({{:kind, kind}, _}), do: @kinds[kind]
+  defp type({{:atom, _}, _}), do: Atom
+  defp type({{:tuple, _}, _}), do: Tuple
+  defp type({:list, _}), do: List
+  defp type({:map, _}), do: Map
+  defp type({{:fun, _}, _}), do: Function
+
+  defp dispatch(state, protocol, type, name, args) do
+    implementation = Module.concat(protocol, type)
+
+    cond do
+      implementation in Beam.implementations(state.beam, protocol) ->
+        remote(state, implementation, name, args)
+
+      Beam.fallback_to_any?(state.beam, protocol) ->
+        remote(state, Module.concat(protocol, Any), name, args)
+
+      true ->
+        nothing(state)
+    end
+  end
+
+  # All code is known when checking, and so are all implementations. Data of unknown origin is
+  # assumed to be a plain collection where one is expected, and not to contain functions or modules to
+  # be called. Otherwise, `Enum.map/2` could do anything if there is a library with lazy streams.
+  #
+  # What is part of a parameter can be determined by the caller.
+  defp dispatch_any(state, protocol, name, [term | args]) do
+    capabilities = term |> Value.capabilities() |> MapSet.delete(:dynamic)
+    parameters = for {:param, index} <- capabilities, do: Value.param(index)
+
+    data =
+      if MapSet.size(capabilities) == 0,
+        do: Value.kind(:data),
+        else: Value.join(Value.kind(:data), Value.opaque(capabilities))
+
+    implementations =
+      state.beam
+      |> Beam.implementations(protocol)
+      |> Enum.filter(&relevant?(state.beam, protocol, name, capabilities, &1))
+
+    each(state, parameters ++ implementations, fn
+      %{} = parameter, state ->
+        run(state, {:dispatch, protocol, name}, [Value.merge_symbols(parameter) | args])
+
+      implementation, state ->
+        remote(state, implementation, name, [data | args])
+    end)
+  end
+
+  defp relevant?(beam, protocol, name, capabilities, implementation) do
+    representative = Trusted.representative(protocol, name)
+
+    cond do
+      implementation in structs(protocol, Trusted.eager_streams()) ->
+        false
+
+      implementation in structs(protocol, [Function, Stream]) ->
+        Enum.any?(capabilities, &match?({:fun, _}, &1))
+
+      Beam.standard?(beam, implementation) ->
+        representative in [nil, implementation]
+
+      protocol in [Enumerable, Collectable] ->
+        implementation in structs(protocol, for({:struct, struct} <- capabilities, do: struct))
+
+      true ->
+        true
+    end
+  end
+
+  defp structs(protocol, types), do: Enum.map(types, &Module.concat(protocol, &1))
+
+  ## Reachable functions
+
+  # Calling any of the reachable functions, any number of times, with whatever is available.
+  defp reach(state, capabilities) do
+    {effects, reached, state} =
+      close_reach(state, MapSet.to_list(capabilities), capabilities, Effects.none())
+
+    value = Value.opaque(reached)
+
+    {effects, state} =
+      Enum.reduce(reached, {effects, state}, fn
+        {:param, index}, {effects, state} ->
+          origin = [{@here, {:latent, :reach}}]
+
+          {Effects.join(effects, Effects.latent(:reach, Value.param(index), [value], origin)),
+           state}
+
+        :dynamic, {effects, state} ->
+          {unknown, _value, state} = unknown(state, :value)
+          {Effects.join(effects, unknown), state}
+
+        _capability, acc ->
+          acc
+      end)
+
+    {effects, value, state}
+  end
+
+  # Collects the functions that are returned by reachable functions, or passed on by them.
+  defp close_reach(state, [{:fun, id} | rest], reached, effects) do
+    {summary, state} = summary(state, {:reach, id})
+
+    passed_on = for {_key, {args, _origin}} <- summary.effects.latent, arg <- args, do: arg
+    found = Value.capabilities({:values, [summary.value | passed_on]})
+    # What the function was given has been collected already.
+    found = found |> MapSet.delete({:param, 0}) |> MapSet.difference(reached)
+
+    effects = Effects.join(effects, %{summary.effects | latent: %{}})
+    close_reach(state, MapSet.to_list(found) ++ rest, MapSet.union(reached, found), effects)
+  end
+
+  defp close_reach(state, [_ | rest], reached, effects),
+    do: close_reach(state, rest, reached, effects)
+
+  defp close_reach(state, [], reached, effects), do: {effects, reached, state}
+
+  @doc """
+  Computes the summary of `{:reach, id}`: calling a function with nothing known about its arguments
+  and captured variables. Parameter 0 stands for all of them.
+  """
+  @spec reach_summary(t, Ineffective.Core.id()) :: outcome
+  def reach_summary(state, {_, _, arity} = id),
+    do: invoke(state, id, List.duplicate(Value.opaque([{:param, 0}]), arity))
+
+  ## Invocation
+
+  @doc "Calls a known function."
+  @spec invoke(t, Ineffective.Core.id(), [Value.t()]) :: outcome
+  def invoke(state, {module, _, _} = id, args) do
+    assumed = assumed(state, id)
+
+    cond do
+      assumed != nil ->
+        {labels(assumed, id), Value.widen({:values, args}), state}
+
+      Primitive.primitive?(id) ->
+        Primitive.call(state, id, args)
+
+      entry = Trusted.get(id) ->
+        trusted(state, id, entry, args)
+
+      Beam.function?(state.beam, id) ->
+        {summary, state} = summary(state, id)
+        instantiate(state, id, summary, args)
+
+      true ->
+        unknown(state, {:module, module})
+    end
+  end
+
+  @doc "The effects of a function with declared labels."
+  def labels(labels, id) do
+    %{Effects.none() | labels: Map.new(labels, &{&1, [{@here, id}]})}
+  end
+
+  defp trusted(state, {_, name, _} = id, entry, args) do
+    capabilities = Value.capabilities({:values, args})
+
+    # Functions without effects can only return what they are given. Other functions could return
+    # something that was stored or sent earlier.
+    unknown =
+      if entry.labels == [] and name != :binary_to_term,
+        do: Value.opaque(capabilities),
+        else: Value.opaque([:dynamic])
+
+    value = Spec.result(state.beam, id, unknown)
+    {effects, _, state} = runs(state, entry.runs, args)
+
+    {reached, _, state} =
+      if entry.calls_arguments != nil,
+        do: reach(state, MapSet.delete(capabilities, :dynamic)),
+        else: nothing(state)
+
+    reached = isolate(reached, entry.calls_arguments)
+    effects = labels(entry.labels, id) |> Effects.join(effects) |> Effects.join(reached)
+    {effects, value, state}
+  end
+
+  defp runs(state, nil, _args), do: nothing(state)
+
+  defp runs(state, {where, what, position}, args) do
+    {effects, value, state} =
+      case {what, Enum.drop(args, position)} do
+        {:fun, [fun | _]} ->
+          run(state, :apply, [fun])
+
+        {:mfa, [module, name, args | _]} ->
+          run(state, :apply_mfa, [module, name, args])
+
+        {:mfa_tuple, [mfa | _]} ->
+          run(state, :apply_mfa, for(i <- 0..2, do: Value.project(mfa, {:elem, i})))
+
+        # The function gets an additional first argument, such as an element of an enumerable.
+        {:prefixed_mfa_tuple, [mfa | _]} ->
+          [module, name, rest] = for i <- 0..2, do: Value.project(mfa, {:elem, i})
+          run(state, :apply_mfa, [module, name, Value.cons(Value.widen({:values, args}), rest)])
+
+        {:prefixed_mfa, [module, name, rest | _]} ->
+          run(state, :apply_mfa, [module, name, Value.cons(Value.opaque([:dynamic]), rest)])
+
+        {{:callbacks, _} = op, [module | _]} ->
+          run(state, op, [module])
+      end
+
+    {isolate(effects, where), value, state}
+  end
+
+  # Exceptions do not leave the process they are raised in.
+  defp isolate(effects, :spawn), do: Effects.handle(effects, Effects.exceptions())
+  defp isolate(effects, _), do: effects
+
+  defp summary(state, key) do
+    state = update_in(state.depends, &MapSet.put(&1, key))
+    {Map.get(state.summaries, key, %{effects: Effects.none(), value: Value.none()}), state}
+  end
+
+  @doc """
+  Bounds the number of latent effects.
+
+  Functions walking recursive data may depend on many parts of it, which are merged. Those
+  depending on many different results are treated as if nothing was known about these.
+  """
+  def limit_latent(state, effects) do
+    counts = Enum.frequencies_by(effects.latent, fn {{op, _, handled}, _} -> {op, handled} end)
+    many? = too_many_latent?(effects)
+
+    {crowded, rest} =
+      Map.split_with(effects.latent, fn {{op, _, handled}, _} ->
+        many? or counts[{op, handled}] > @max_latent
+      end)
+
+    merged = Effects.merge_latent(%{Effects.none() | latent: crowded})
+
+    {on_results, on_parameters} =
+      Map.split_with(merged.latent, fn {{_, head, _}, _} ->
+        match?([{:sym, {:result, _, _}, _}], Map.keys(head))
+      end)
+
+    effects = Effects.join(%{effects | latent: rest}, %{merged | latent: on_parameters})
+
+    Enum.reduce(on_results, {effects, state}, fn
+      {{op, head, handled}, {args, origin}}, {effects, state} ->
+        {more, _value, state} = run(state, op, [Value.widen(head) | args])
+        {Effects.join(effects, trace(more, origin, handled)), state}
+    end)
+  end
+
+  @doc "Whether there are more latent effects than one function may have."
+  def too_many_latent?(effects), do: map_size(effects.latent) > @max_latent_total
+
+  # The effects of a formerly latent call, which was found at the end of `origin`.
+  defp trace(effects, origin, handled) do
+    {path, [{site, _}]} = Enum.split(origin, -1)
+    effects |> Effects.handle(handled) |> locate(site) |> Effects.map_origins(&(path ++ &1))
+  end
+
+  # Replaces the parameters in a summary by the arguments, and runs what was latent.
+  defp instantiate(state, id, summary, args) do
+    args = Enum.map(args, &Value.normalize/1)
+    labels = %{summary.effects | latent: %{}}
+
+    if state.depth >= @max_depth and summary.effects.latent != %{} do
+      {effects, value, state} = unknown(state, :depth)
+      {Effects.join(called(labels, id), effects), value, state}
+    else
+      state = %{state | depth: state.depth + 1}
+
+      {effects, state} =
+        Enum.reduce(summary.effects.latent, {labels, state}, fn latent, {effects, state} ->
+          {more, state} = instantiate_latent(state, latent, args)
+          {Effects.join(effects, more), state}
+        end)
+
+      {effects, state} = limit_latent(state, effects)
+
+      {value, state} = substitute(summary.value, args, %{}, state)
+      {called(effects, id), value, %{state | depth: state.depth - 1}}
+    end
+  end
+
+  defp called(effects, id), do: Effects.map_origins(effects, &[{@here, id} | &1])
+
+  defp instantiate_latent(state, {{op, head, handled}, {op_args, origin}}, args) do
+    {[head | op_args], state} =
+      Enum.map_reduce([head | op_args], state, &substitute(&1, args, %{}, &2))
+
+    # What a function can reach may include more than the parameter it was latent in.
+    head = if op == :reach, do: head |> Value.join(hd(op_args)) |> Value.widen(), else: head
+    {effects, _value, state} = run(state, op, [head | op_args])
+    {trace(effects, origin, handled), state}
+  end
+
+  ## Substitution
+
+  @doc """
+  Replaces parameters by arguments, and references to recursive values by the values given in
+  `recursive`. Symbolic results are computed if they do not depend on a parameter anymore.
+  """
+  def substitute({:values, values}, args, recursive, state) do
+    {values, state} = Enum.map_reduce(values, state, &substitute(&1, args, recursive, &2))
+    {{:values, values}, state}
+  end
+
+  def substitute(value, args, recursive, state) do
+    Enum.reduce(value, {Value.none(), state}, fn {key, payload}, {result, state} ->
+      {value, state} = substitute_alternative(key, payload, args, recursive, state)
+      {Value.join(result, value), state}
+    end)
+  end
+
+  defp substitute_alternative(
+         {:sym, {:param, index}, path} = key,
+         payload,
+         args,
+         _recursive,
+         state
+       ) do
+    # Without arguments, only recursive values are replaced.
+    if args == [],
+      do: {%{key => payload}, state},
+      else: {args |> Enum.at(index) |> Value.follow(path), state}
+  end
+
+  defp substitute_alternative({:sym, {:result, op, head}, path}, payload, args, recursive, state) do
+    {new_head, state} = substitute(head, args, recursive, state)
+    key = {:sym, {:result, op, head}, []}
+
+    call = fn result, state ->
+      recursive = Map.put(recursive, key, result)
+      {payload, state} = Enum.map_reduce(payload, state, &substitute(&1, args, recursive, &2))
+      # The effects of this call are among the latent ones of the function.
+      {_effects, value, state} = run(state, op, [new_head | payload])
+      {value, state}
+    end
+
+    {value, state} = fixpoint(call, Value.none(), @max_unfold, state)
+    {Value.follow(value, path), state}
+  end
+
+  defp substitute_alternative({:rec, key, path} = alternative, [], _args, recursive, state) do
+    case recursive do
+      %{^key => value} -> {Value.follow(value, path), state}
+      %{} -> {%{alternative => []}, state}
+    end
+  end
+
+  defp substitute_alternative(:opaque, capabilities, args, _recursive, state) when args != [] do
+    capabilities =
+      Enum.reduce(capabilities, MapSet.new(), fn
+        {:param, index}, acc ->
+          args |> Enum.at(index) |> Value.capabilities() |> MapSet.union(acc)
+
+        capability, acc ->
+          MapSet.put(acc, capability)
+      end)
+
+    {Value.opaque(capabilities), state}
+  end
+
+  defp substitute_alternative({:fun, id} = key, captured, args, recursive, state) do
+    {captured, state} =
+      Enum.map_reduce(captured, state, &substitute(&1, args, Map.delete(recursive, key), &2))
+
+    {Value.fun(id, captured), state}
+  end
+
+  defp substitute_alternative(key, payload, args, recursive, state) do
+    {payload, state} =
+      Value.map_payload(key, payload, state, &substitute(&1, args, recursive, &2))
+
+    {%{key => payload}, state}
+  end
+
+  defp fixpoint(call, previous, steps, state) do
+    {value, state} = call.(previous, state)
+    value = previous |> Value.join(value) |> Value.normalize()
+    value = if steps > 0, do: value, else: Value.widen(value)
+
+    if value == previous, do: {value, state}, else: fixpoint(call, value, steps - 1, state)
+  end
+end

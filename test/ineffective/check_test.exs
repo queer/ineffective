@@ -1,0 +1,50 @@
+defmodule Ineffective.CheckTest do
+  use Ineffective.EffectCase, async: false
+
+  @code """
+  defmodule Shop.Cart do
+    def total(items), do: items |> Enum.map(&price/1) |> Enum.sum()
+    def sum(items), do: total(items)
+    def map(items, f), do: Enum.map(items, f)
+    defp price(item), do: Shop.Prices.fetch(item)
+  end
+  defmodule Shop.Prices do
+    def fetch(item) do
+      IO.puts(item)
+      1
+    end
+  end
+  """
+
+  defp check(rules, options \\ []) do
+    modules = compile(@code)
+    Ineffective.check(Keyword.keys(modules), rules, [modules: modules] ++ options)
+  end
+
+  test "reports the same cause once, where it occurs" do
+    assert [violation] = check([{"Shop.Cart", deny: [:io]}])
+    assert violation.effect == :io
+    assert violation.function == {Shop.Cart, :total, 1}
+    assert violation.rule.source == "Shop.Cart"
+    assert violation.site == {"sample.ex", 9}
+  end
+
+  test "effects of callbacks count where the callback is given" do
+    refute Enum.any?(
+             check([{"Shop.Cart", deny: :all}]),
+             &(&1.function == {Shop.Cart, :map, 2})
+           )
+  end
+
+  test "has no complaints if everything is allowed" do
+    assert check([]) == []
+    assert check([{"Shop.Cart", deny: :all}], assume: [{"Shop.Prices", []}]) == []
+  end
+
+  test "explains violations" do
+    [violation] = check([{"Shop.Cart", deny: [:io]}])
+    text = Ineffective.Report.explain(violation.function, violation.origin)
+    assert text =~ "Shop.Cart.price/1 calls Shop.Prices.fetch/1 (sample.ex:5)"
+    assert text =~ "Shop.Prices.fetch/1 calls IO.puts/1 (sample.ex:9)"
+  end
+end
