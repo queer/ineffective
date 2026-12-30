@@ -44,7 +44,9 @@ defmodule Ineffective.Call do
     reentered: MapSet.new(),
     unstable?: false,
     widen?: false,
+    # The number of calls made, and arguments shared by all calls of an operation if there are many.
     runs: 0,
+    shared: %{},
     depth: 0
   ]
 
@@ -61,6 +63,10 @@ defmodule Ineffective.Call do
 
   # The same happens after this many calls in a single function.
   @max_runs 100
+
+  # Simplified arguments may still differ in what can be reached through them, in thousands of ways.
+  # After this many calls, those of the same operation share their arguments.
+  @max_simplified_runs 1000
 
   # How many different values one kind of latent effect may depend on, and how many latent effects
   # there may be in total.
@@ -93,7 +99,8 @@ defmodule Ineffective.Call do
   """
   @spec run(t, Effects.op(), [Value.t()]) :: outcome
   def run(state, op, args) do
-    key = {op, simplify(state, op, args)}
+    {args, state} = simplify(state, op, args)
+    key = {op, args}
 
     case state do
       %{memo: %{^key => {effects, value}}} ->
@@ -120,9 +127,19 @@ defmodule Ineffective.Call do
           end)
       end)
 
-    if nested < @max_nested and state.runs < @max_runs,
-      do: args,
-      else: Enum.map(args, &Value.normalize(&1, 1))
+    cond do
+      state.runs >= @max_simplified_runs ->
+        args = Enum.map(args, &Value.widen/1)
+        key = {op, length(args)}
+        shared = Enum.zip_with(args, Map.get(state.shared, key, args), &Value.join/2)
+        {shared, put_in(state.shared[key], shared)}
+
+      nested < @max_nested and state.runs < @max_runs ->
+        {args, state}
+
+      true ->
+        {Enum.map(args, &Value.normalize(&1, 1)), state}
+    end
   end
 
   defp run(state, {op, [head | args]} = key, previous, steps) do
@@ -146,7 +163,15 @@ defmodule Ineffective.Call do
     if unstable? and MapSet.size(outer) == 0 do
       # Everything remembered since `started` relied on preliminary outcomes.
       partial = Map.put(finished.partial, key, outcome)
-      state = %{state | partial: partial, depends: finished.depends, runs: finished.runs}
+
+      state = %{
+        state
+        | partial: partial,
+          depends: finished.depends,
+          runs: finished.runs,
+          shared: finished.shared
+      }
+
       run(state, key, outcome, steps - 1)
     else
       {effects, value} = outcome
@@ -386,21 +411,20 @@ defmodule Ineffective.Call do
 
   defp callable?(_state, _op, _module, _arity), do: true
 
-  # Functions like `__schema__/1` are generated, and only make sense for modules of a certain kind. As
-  # all code is known when checking, the module is one of these. Other names are too common.
-  defp unknown_module(state, {:remote, name}, args) do
+  # Functions like `__schema__/1` are generated, and only exist in modules of a certain kind. As all
+  # code is known when checking, the module is one of these.
+  defp unknown_module(state, {:remote, name}, args) when name != :__info__ do
     arity = length(args)
-    exporters = if reflection?(name), do: Beam.exporters(state.beam, name), else: %{}
+    generated? = String.starts_with?(Atom.to_string(name), "__")
+    exporters = if generated?, do: Beam.exporters(state.beam, name), else: %{}
 
     case for {module, arities} <- exporters, arity in arities, do: module do
       [] -> unknown(state, {:remote, name, arity})
-      modules -> each(state, Enum.sort(modules), &remote(&2, &1, name, args))
+      modules -> each(state, modules, &remote(&2, &1, name, args))
     end
   end
 
   defp unknown_module(state, op, _args), do: unknown(state, op)
-
-  defp reflection?(name), do: String.starts_with?(Atom.to_string(name), "__")
 
   defp apply_list(state, module, name, args) do
     each(state, args, fn
@@ -588,14 +612,20 @@ defmodule Ineffective.Call do
       captured: callable,
       callable: callable,
       given: given,
+      called: %{},
       effects: Effects.none()
     }
 
     {closure, state} = close_reach(state, closure)
     value = Value.opaque(available(closure))
 
+    effects =
+      for {_, effects} <- closure.called, reduce: closure.effects do
+        all -> Effects.join(all, %{effects | latent: %{}})
+      end
+
     {effects, state} =
-      Enum.reduce(closure.callable, {closure.effects, state}, fn
+      Enum.reduce(closure.callable, {effects, state}, fn
         {:param, index}, {effects, state} ->
           origin = [{@here, {:latent, :reach}}]
           latent = Effects.latent(:reach, Value.param(index), [value], origin)
@@ -616,73 +646,111 @@ defmodule Ineffective.Call do
 
   # Collects the functions that are called, and everything they return or pass on.
   defp close_reach(state, closure) do
-    functions = for {:fun, id} <- closure.callable, do: id
-
-    {next, state} =
-      Enum.reduce(functions, {closure, state}, fn id, {closure, state} ->
-        {summary, state} = summary(state, {:reach, id})
-        add_called(state, closure, id, summary)
-      end)
-
-    if next.callable == closure.callable and next.given == closure.given,
-      do: {next, state},
-      else: close_reach(state, next)
+    {closure, state} = call_all(state, closure)
+    {next, state} = run_latent(state, closure)
+    if next.given == closure.given, do: {next, state}, else: close_reach(state, next)
   end
 
-  defp add_called(state, closure, id, %{effects: effects, value: value}) do
-    given = Value.opaque(available(closure))
+  # Calls functions until there are no others to call.
+  defp call_all(state, closure) do
+    called = for {:fun, id} <- closure.callable, not is_map_key(closure.called, id), do: id
 
-    # What a function captured is found in the same value. If it was created by another function, it
-    # may also have captured something that one was given.
-    created? = {:fun, id} in closure.given
-    captured = if created?, do: given, else: Value.opaque(closure.captured)
+    {next, state} =
+      Enum.reduce(called, {closure, state}, fn id, {closure, state} ->
+        {summary, state} = summary(state, {:reach, id})
+        found = Value.capabilities(summary.value)
 
-    {used, latent} =
-      Map.split_with(effects.latent, fn {{op, _, _}, _} -> use_of_available(op) != :other end)
-
-    {results, {more_effects, state}} =
-      Enum.map_reduce(latent, {%{effects | latent: %{}}, state}, fn latent, {effects, state} ->
-        {more, result, state} = instantiate_latent(state, latent, [given, captured])
-        {result, {Effects.join(effects, more), state}}
+        {%{
+           closure
+           | called: Map.put(closure.called, id, summary.effects),
+             given: MapSet.union(closure.given, found)
+         }, state}
       end)
 
     uses =
-      for {{op, head, _}, _} <- used do
-        calls_captured? =
-          use_of_available(op) == :anything and head == Value.param(@captured) and not created?
-
-        # All that is captured is called anyway.
-        if calls_captured?, do: :nothing, else: use_of_available(op)
+      for {id, effects} <- next.called, {{op, head, _}, _} <- effects.latent, uniq: true do
+        # All that is captured is called anyway, unless another function created this one.
+        captured? = head == Value.param(@captured) and not created?(next, id)
+        use = use_of_available(op)
+        if use == :anything and captured?, do: :nothing, else: use
       end
 
-    called = Enum.map(uses, &called_available(state.beam, &1, available(closure)))
+    next =
+      update_in(next.callable, &MapSet.union(&1, called_available(state.beam, uses, next)))
 
-    {%{
-       closure
-       | callable: Enum.reduce(called, closure.callable, &MapSet.union/2),
-         given: MapSet.union(closure.given, Value.capabilities({:values, [value | results]})),
-         effects: Effects.join(closure.effects, more_effects)
-     }, state}
+    if next.callable == closure.callable, do: {next, state}, else: call_all(state, next)
+  end
+
+  # What a function captured is found in the same value. If it was created by another function, it may
+  # also have captured something that one was given.
+  defp created?(closure, id), do: {:fun, id} in closure.given
+
+  # Runs calls which depend on something captured or given in another way.
+  defp run_latent(state, closure) do
+    given = Value.opaque(available(closure))
+    captured = Value.opaque(closure.captured)
+
+    {created, others} = Enum.split_with(closure.called, fn {id, _} -> created?(closure, id) end)
+
+    for {functions, args} <- [{created, [given, given]}, {others, [given, captured]}],
+        latent <- latent(functions),
+        reduce: {closure, state} do
+      {closure, state} ->
+        {effects, value, state} = instantiate_latent(state, latent, args)
+
+        {%{
+           closure
+           | effects: Effects.join(closure.effects, effects),
+             given: MapSet.union(closure.given, Value.capabilities(value))
+         }, state}
+    end
+  end
+
+  defp latent(functions) do
+    for {_, effects} <- functions, reduce: %{} do
+      latent ->
+        used =
+          Map.filter(effects.latent, fn {{op, _, _}, _} -> use_of_available(op) == :other end)
+
+        Effects.join(%{labels: %{}, latent: latent}, %{labels: %{}, latent: used}).latent
+    end
   end
 
   # What is known about the available functions: those in streams are called by enumerating these,
   # but unknown data is not assumed to be a stream.
-  defp called_available(_beam, :nothing, _available), do: MapSet.new()
+  defp called_available(beam, uses, closure) do
+    available = available(closure)
 
-  defp called_available(beam, calls, available) do
-    collections =
-      for {:struct, struct} <- available,
-          protocol <- [Enumerable, Collectable],
+    cond do
+      :anything in uses ->
+        MapSet.union(available, collections(beam, available))
+
+      :known in uses ->
+        available |> MapSet.delete(:dynamic) |> MapSet.union(collections(beam, available))
+
+      true ->
+        MapSet.new()
+    end
+  end
+
+  defp collections(beam, available) do
+    for {:struct, struct} <- available,
+        function <- collection(beam, struct),
+        into: MapSet.new(),
+        do: {:fun, function}
+  end
+
+  # The functions which implement a protocol for collections, if a struct is not a standard one.
+  defp collection(beam, struct) do
+    Beam.memoize(beam, {:collection, struct}, fn ->
+      for protocol <- [Enumerable, Collectable],
           implementation = Module.concat(protocol, struct),
           not Beam.standard?(beam, implementation),
           Beam.exists?(beam, implementation),
           {name, arity} <- Beam.exports(beam, implementation),
           {name, arity} in protocol.__protocol__(:functions),
-          into: MapSet.new(),
-          do: {:fun, {implementation, name, arity}}
-
-    known = if calls == :anything, do: available, else: MapSet.delete(available, :dynamic)
-    MapSet.union(known, collections)
+          do: {implementation, name, arity}
+    end)
   end
 
   @doc """
