@@ -83,7 +83,7 @@ defmodule Ineffective.Report do
       {:key, key}, acc -> "#{inspect(key)} of #{acc}"
       :head, acc -> "the elements of #{acc}"
       :tail, acc -> "the tail of #{acc}"
-      {:type, _}, acc -> acc
+      {filter, _}, acc when filter in [:type, :not_type] -> acc
       :any, acc -> "the contents of #{acc}"
       :deep, acc -> "anything in #{acc}"
     end)

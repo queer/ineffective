@@ -61,7 +61,7 @@ defmodule Ineffective.Value do
           | :tail
           | :any
           | :deep
-          | {:type, :list | :map | :tuple}
+          | {:type | :not_type, :list | :map | :tuple}
   @type capability ::
           {:fun, Ineffective.Core.id()}
           | {:module, module}
@@ -235,8 +235,8 @@ defmodule Ineffective.Value do
   Selects a part of a value.
 
   `:any` selects all keys and values of a map or all elements of a tuple. Selecting `:tail` gives
-  the list itself if its length is unknown. `{:type, type}` leaves only the alternatives of a type.
-  Parts that do not exist are no value.
+  the list itself if its length is unknown. `{:type, type}` leaves only the alternatives of a type,
+  and `{:not_type, type}` all others. Parts that do not exist are no value.
   """
   @spec project(t, selector) :: t
   def project(value, selector),
@@ -257,6 +257,9 @@ defmodule Ineffective.Value do
 
   defp project_alternative({key, payload}, {:type, type}),
     do: if(type(key) == type, do: %{key => payload}, else: none())
+
+  defp project_alternative({key, payload}, {:not_type, type}),
+    do: if(type(key) == type, do: none(), else: %{key => payload})
 
   defp project_alternative({{:tuple, _, _}, elements}, {:elem, index}),
     do: Enum.at(elements, index, none())
@@ -279,25 +282,37 @@ defmodule Ineffective.Value do
 
   defp project_alternative(_alternative, _selector), do: none()
 
-  defp applicable?([{:type, type} | _], selector) do
+  defp applicable?(path, selector) do
     case selector do
-      {:type, other} -> type == other
-      {:key, _} -> type == :map
-      {:elem, _} -> type == :tuple
-      :any -> type in [:map, :tuple]
-      selector when selector in [:head, :tail] -> type == :list
+      {:type, type} -> possible?(path, type)
+      {:not_type, type} -> not match?([{:type, ^type} | _], path)
+      {:key, _} -> possible?(path, :map)
+      {:elem, _} -> possible?(path, :tuple)
+      :any -> possible?(path, :map) or possible?(path, :tuple)
+      selector when selector in [:head, :tail] -> possible?(path, :list)
       :deep -> true
     end
   end
 
-  defp applicable?(_path, _selector), do: true
+  defp possible?([{:type, type} | _], other), do: type == other
+  defp possible?([{:not_type, type} | path], other), do: type != other and possible?(path, other)
+  defp possible?(_path, _type), do: true
 
   # Paths are stored in reverse. Unlike in a concrete list, the elements of a symbolic one are not
   # told apart: in a path, `:head` is any element and `:tail` any remaining list. Functions walking
   # recursive data would select ever deeper parts, so repeated selectors are replaced by `:deep`.
   # A type is only needed until something else is selected, which determines it just as well.
   defp extend([:deep], _selector), do: [:deep]
-  defp extend([{:type, _} | path], selector), do: extend(path, selector)
+  defp extend([{:type, _} | _] = path, {:not_type, _}), do: path
+
+  defp extend(path, {:not_type, _} = selector) do
+    {excluded, path} = Enum.split_while(path, &match?({:not_type, _}, &1))
+    Enum.uniq(Enum.sort([selector | excluded])) ++ path
+  end
+
+  defp extend([{filter, _} | path], selector) when filter in [:type, :not_type],
+    do: extend(path, selector)
+
   defp extend(path, {:type, _} = selector), do: [selector | path]
   defp extend(_path, :deep), do: [:deep]
   defp extend([:tail | _] = path, :tail), do: path
@@ -306,6 +321,10 @@ defmodule Ineffective.Value do
   defp extend(path, selector) do
     if selector in path or length(path) == @max_path, do: [:deep], else: [selector | path]
   end
+
+  @doc "Whether an alternative may be of a type."
+  def possible_type?({:sym, _, path}, type), do: possible?(path, type)
+  def possible_type?(key, type), do: type(key) in [type, :unknown]
 
   @doc "The type of an alternative, if it is known."
   def type({:atom, _}), do: :atom
@@ -619,7 +638,7 @@ defmodule Ineffective.Value do
     end)
   end
 
-  defp covered_symbol?(value, root, [{:type, _} | path]),
+  defp covered_symbol?(value, root, [{filter, _} | path]) when filter in [:type, :not_type],
     do: is_map_key(value, {:sym, root, path}) or covered_symbol?(value, root, path)
 
   defp covered_symbol?(value, root, _path), do: is_map_key(value, {:sym, root, [:deep]})

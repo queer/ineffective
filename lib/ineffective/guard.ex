@@ -85,6 +85,33 @@ defmodule Ineffective.Guard do
 
   def narrow(_guard, env), do: env
 
+  @doc """
+  Limits the values matched by variables to those for which a guard does not hold.
+
+  Only a single type check is understood.
+  """
+  @spec exclude(tuple | atom, [term], [Value.t()]) :: [Value.t()]
+  def exclude({:call, _, {:value, module}, {:value, name}, [{:var, variable}]}, patterns, values) do
+    with [{:atom, :erlang}] <- Map.keys(module),
+         [{:atom, check}] when check not in @partial_checks <- Map.keys(name),
+         %{^check => types} <- @type_checks do
+      Enum.zip_with(patterns, values, fn
+        {:var, ^variable}, value -> without_types(value, types)
+        _pattern, value -> value
+      end)
+    else
+      _ -> values
+    end
+  end
+
+  def exclude(_guard, _patterns, values), do: values
+
+  defp without_types(value, [type]) when type in [:list, :map, :tuple],
+    do: Value.project(value, {:not_type, type})
+
+  defp without_types(value, types),
+    do: Map.reject(value, fn {key, _} -> Value.type(key) in types end)
+
   # A symbol for a value without parts, or with parts that depend on its type.
   defp of_types(value, types) do
     value
@@ -192,6 +219,7 @@ defmodule Ineffective.Guard do
         type = Value.type(key)
 
         cond do
+          not Enum.any?(types, &Value.possible_type?(key, &1)) -> Value.atom(false)
           type == :unknown or (type in types and check in @partial_checks) -> Value.boolean()
           type in types -> Value.atom(true)
           true -> Value.atom(false)

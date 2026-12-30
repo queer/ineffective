@@ -286,9 +286,17 @@ defmodule Ineffective.Eval do
       result = Value.join(result, value)
 
       case {certainty, holds} do
-        {:yes, :yes} -> {result, state}
-        {:maybe, :yes} -> clauses(rest, exclude(patterns, subjects), env, result, state)
-        {_, :maybe} -> clauses(rest, subjects, env, result, state)
+        {:yes, :yes} ->
+          {result, state}
+
+        {:maybe, :yes} ->
+          clauses(rest, exclude(patterns, subjects), env, result, state)
+
+        {:yes, :maybe} ->
+          clauses(rest, Guard.exclude(guard, patterns, subjects), env, result, state)
+
+        {:maybe, :maybe} ->
+          clauses(rest, subjects, env, result, state)
       end
     else
       :no -> clauses(rest, subjects, env, result, state)
