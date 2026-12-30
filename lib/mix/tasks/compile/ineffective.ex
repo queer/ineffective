@@ -29,7 +29,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
 
   use Mix.Task.Compiler
 
-  alias Ineffective.Report
+  alias Ineffective.{Beam, Report}
   alias Mix.Task.Compiler.Diagnostic
 
   @recursive true
@@ -79,7 +79,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
   # this checker, and the configuration.
   defp fingerprint(config) do
     beams =
-      for path <- :code.get_path(),
+      for path <- Beam.paths(),
           file <- Path.wildcard(Path.join(path, "*.beam")),
           {:ok, %{size: size, mtime: mtime}} <- [File.stat(file)],
           do: {file, size, mtime}

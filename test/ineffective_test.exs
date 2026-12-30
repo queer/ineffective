@@ -345,16 +345,20 @@ defmodule IneffectiveTest do
       assert effects("def run, do: apply(Loud, :go, :ets.lookup(:a, 1))", @loud) == [:io, :state]
     end
 
+    test "to an unknown function of a known module considers all with the same arity" do
+      other =
+        "defmodule Other do\ndef a(_), do: self()\ndef b(_), do: IO.puts(1)\ndef c, do: exit(1)\nend"
+
+      code = "def run(name), do: apply(Other, String.to_existing_atom(name), [1])"
+      assert effects(code, other, {:run, 1}) == [:io, :process]
+    end
+
     test "to an unknown target is :dynamic" do
       assert :dynamic in effects("def run, do: Application.get_env(:a, :b).go(1)")
       assert :dynamic in effects("def run, do: hd(:ets.lookup(:a, 1)).()")
       assert :dynamic in effects("def run, do: String.to_atom(IO.gets(\"\")).go(1)")
 
-      assert :dynamic in effects(
-               "def run, do: apply(Loud, String.to_atom(IO.gets(\"\")), [1])",
-               @loud
-             )
-
+      assert :dynamic in effects("def run, do: apply(Enum, :ets.first(:a), [1])")
       assert :dynamic in effects("def run, do: (receive do f -> f.() end)")
     end
 

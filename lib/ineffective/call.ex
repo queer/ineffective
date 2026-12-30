@@ -250,8 +250,22 @@ defmodule Ineffective.Call do
   defp resolve(state, {:apply_name, module}, {{:atom, name}, _}, [args]),
     do: apply_list(state, module, name, args)
 
-  defp resolve(state, {:apply_name, _module} = op, alternative, _args),
-    do: unknown_module(state, alternative, op)
+  # `apply(__MODULE__, action, [conn, params])` can call any exported function with two arguments.
+  # In Elixir and OTP, that would be too many to be of use.
+  defp resolve(state, {:apply_name, module} = op, {key, _} = alternative, [args])
+       when key in [:opaque, {:kind, :atom}] do
+    cond do
+      data?(state, module) ->
+        nothing(state)
+
+      Beam.standard?(state.beam, module) or not Beam.readable?(state.beam, module) ->
+        unknown_module(state, alternative, op)
+
+      true ->
+        names = state.beam |> Beam.exports(module) |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+        each(state, names, &apply_list(&2, module, &1, args))
+    end
+  end
 
   defp resolve(state, {:dispatch, protocol, name}, alternative, args) do
     all_args = [Map.new([alternative]) | args]
@@ -669,7 +683,7 @@ defmodule Ineffective.Call do
 
   @doc "Calls a known function."
   @spec invoke(t, Ineffective.Core.id(), [Value.t()]) :: outcome
-  def invoke(state, {module, _, _} = id, args) do
+  def invoke(state, {module, name, _} = id, args) do
     assumed = assumed(state, id)
 
     cond do
@@ -681,6 +695,11 @@ defmodule Ineffective.Call do
 
       entry = Trusted.get(id) ->
         trusted(state, id, entry, args)
+
+      # Looks for modules at run time, until the protocol is consolidated.
+      name == :impl_for and Beam.protocol?(state.beam, module) ->
+        implementations = Beam.implementations(state.beam, module)
+        {Effects.none(), Value.join(Enum.map([nil | implementations], &Value.atom/1)), state}
 
       Beam.function?(state.beam, id) ->
         {summary, state} = summary(state, id)

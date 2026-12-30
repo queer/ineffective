@@ -36,7 +36,7 @@ defmodule Ineffective.Beam do
   @spec new([{module, binary}]) :: t
   def new(modules \\ []) do
     files =
-      for path <- Enum.reverse(:code.get_path() ++ [preloaded_path()]),
+      for path <- Enum.reverse(paths()),
           {:ok, files} <- [:file.list_dir(path)],
           file <- files,
           :filename.extension(file) == ~c".beam" do
@@ -58,8 +58,17 @@ defmodule Ineffective.Beam do
   @doc "Frees all memory."
   def delete(beam), do: :ets.delete(beam.table)
 
-  # `erlang`, `prim_file` and others are part of the emulator and not in the code path.
-  defp preloaded_path, do: :filename.join(:code.lib_dir(:erts), ~c"ebin")
+  @doc """
+  The directories with all modules.
+
+  Consolidated protocols are left out. They are copies, which Mix may write anew at any time.
+  """
+  @spec paths() :: [charlist]
+  def paths do
+    # `erlang`, `prim_file` and others are part of the emulator and not in the code path.
+    preloaded = :filename.join(:code.lib_dir(:erts), ~c"ebin")
+    Enum.reject(:code.get_path(), &(:filename.basename(&1) == ~c"consolidated")) ++ [preloaded]
+  end
 
   @doc "Whether a module exists."
   def exists?(beam, module) do
@@ -110,9 +119,11 @@ defmodule Ineffective.Beam do
 
   @doc "Whether calling the function dispatches on the type of its first argument."
   def protocol_function?(beam, {module, name, arity}) do
-    arity > 0 and name not in @protocol_meta and
-      lookup(beam, module, {:protocol, module}, nil) != nil
+    arity > 0 and name not in @protocol_meta and protocol?(beam, module)
   end
+
+  @doc "Whether a module is a protocol."
+  def protocol?(beam, module), do: lookup(beam, module, {:protocol, module}, nil) != nil
 
   @doc "Whether a protocol uses the implementation for `Any` if there is no other."
   def fallback_to_any?(beam, protocol),

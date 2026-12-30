@@ -267,7 +267,7 @@ defmodule Ineffective.Trusted do
     # about them anymore. They are thus counted where a stream is created. See
     # `@eager_streams`.
     {File, [:fs], ~w(stream!)a},
-    {IO, [:io], ~w(binstream stream)a},
+    {IO, [:io], ~w(binstream stream warn)a},
     {Kernel, [], ~w(inspect)a},
     # The functions called by these arrive as a message, or as an argument of `init/1`.
     {Agent, [:process, :message], ~w(start start_link)a},

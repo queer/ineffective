@@ -1,0 +1,137 @@
+# Ineffective
+
+Compile-time effect checking for Elixir. It works on unmodified code: effects are inferred from
+compiled modules, and a policy in `mix.exs` says which ones are allowed where.
+
+```elixir
+def project do
+  [
+    app: :shop,
+    compilers: Mix.compilers() ++ [:ineffective],
+    ineffective: [
+      rules: [
+        {"Shop.Pricing", deny: :all, allow: [:raise, :state]},
+        {"Shop.Catalog.*", deny: [:net, :fs]}
+      ]
+    ],
+    deps: [{:ineffective, github: "queer/ineffective", runtime: false}]
+  ]
+end
+```
+
+```
+$ mix compile
+error: Shop.Pricing.label/1 has the effect :fs, which is denied by the rule for "Shop.Pricing"
+
+  Shop.Pricing.label/1 calls Shop.Audit.log/1 (lib/shop.ex:45)
+  Shop.Audit.log/1 calls Shop.Audit.write/1 (lib/audit.ex:2)
+  Shop.Audit.write/1 calls File.write!/2 (lib/audit.ex:3)
+  ...
+```
+
+To see effects without a policy:
+
+```
+$ mix ineffective Enum.map/2
+Enum.map/2
+  effects: none
+  and those of:
+    - Enumerable.reduce for argument 1
+    - calling argument 2
+
+$ mix ineffective --explain "Shop.*"
+```
+
+## Effects
+
+| Effect | Meaning |
+| --- | --- |
+| `:io` | console, IO devices, logging |
+| `:fs` | file system |
+| `:net` | network, other nodes |
+| `:os` | environment variables, external programs, halting the VM |
+| `:process` | starting, linking, monitoring, naming or inspecting processes |
+| `:message` | sending, receiving or waiting for messages |
+| `:state` | ETS, process dictionary, application environment, ... |
+| `:time` | clocks, sleeping |
+| `:random` | randomness, unique references |
+| `:code` | loading or evaluating code |
+| `:raise`, `:throw`, `:exit` | exceptions raised on purpose and not caught |
+| `:dynamic` | cannot be determined |
+
+Rules match a module, a namespace (`"Shop.*"`), a function (`"Shop.Clock.now/0"`) or everything
+(`"*"`). The most specific rule that mentions an effect decides. `:dynamic` is denied wherever any
+effect is denied, unless a rule lists it. See `Ineffective.Policy`.
+
+## What is followed
+
+- Calls through any number of functions, modules, dependencies, Elixir and OTP.
+- Functions passed as arguments, captured, returned, or stored in data. `Enum.map/2` has the effects
+  of the function it is given, separately for every caller.
+- Modules in variables, arguments, attributes and structs, `apply/3`, and `apply(Known, name, args)`
+  with an unknown name.
+- Protocols: the implementation for a known type, otherwise all that could be meant.
+- `try`, `catch`, `rescue`: a caught exception is no effect.
+- Functions run by tasks, agents, and new processes, and callbacks of a `GenServer` being started.
+
+An effect that depends on an argument of a public function is part of its signature, but no
+violation. It counts where the function is called with an argument that has the effect.
+
+## Boundaries
+
+`assume` sets the effects of modules or functions instead of inferring them. This is needed for
+native code, and useful for libraries which decide at run time what to call. With Ecto and Phoenix:
+
+```elixir
+ineffective: [
+  rules: [...],
+  assume: [
+    {"Shop.Repo", [:net, :raise]},
+    # The adapter, schema and type modules are only known at run time.
+    {"Ecto.Queryable", []},
+    {"Ecto.Changeset", [:raise]},
+    # Event handlers are attached at run time.
+    {":telemetry", []}
+  ]
+]
+```
+
+Assumed functions are taken not to call functions they are given.
+
+## Limits
+
+A result is wrong if one of these does not hold:
+
+- The table of built-in functions in `Ineffective.Trusted` and the typespecs of Elixir and OTP are
+  correct. Typespecs of other code are not used.
+- Data that comes from messages, ETS and the like is a plain collection where it is enumerated, and
+  does not contain functions or modules to call. Calling such a value directly is `:dynamic`.
+- `inspect/2`, exception messages and callbacks of exceptions are pure, and so are calendars and
+  `Access` implementations which are not known.
+- `GenServer.call/2` and similar only have the effects of talking to a process, such as `:message`.
+  What the server does in response is not attributed to the caller.
+
+Also:
+
+- Failures any expression can have are not tracked, such as a failed match, or an error raised by
+  Elixir and OTP for an invalid argument. Their functions ending in `!` do have the effect `:raise`.
+- `File.stream!/1` and `IO.stream/0` have their effects where the stream is created.
+- Starting a supervisor is `:dynamic`, as its children are only known at run time.
+- Macros are not checked, but the code they generate is.
+- Modules compiled without debug info are `:dynamic`. Mix includes it by default.
+
+## Cost
+
+Only functions with a rule that denies something are analysed, together with all they call. Results
+for dependencies are kept in `_build` until one of them changes.
+
+A small Phoenix and Ecto application with the assumptions above takes about 2 seconds after a
+change, and less than one if nothing has changed. Without assumptions, following `Repo.all/1` into
+Ecto's query planner takes minutes the first time.
+
+## Development
+
+`mix test` includes a comparison with reality: `test/ineffective/runtime_test.exs` runs the examples
+in Elixir's documentation under tracing, and checks that every effect which happens was inferred.
+
+Start reading at `Ineffective`, which explains how the parts fit together.
