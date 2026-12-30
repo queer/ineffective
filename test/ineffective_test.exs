@@ -531,6 +531,10 @@ defmodule IneffectiveTest do
       assert effects(code, "", {:run, 1}) == [:io]
     end
 
+    test "include the send operator of Erlang" do
+      assert effects("def run(pid), do: :erlang.!(pid, 1)", "", {:run, 1}) == [:message]
+    end
+
     test "exit if a process does not answer" do
       assert effects("def run, do: :gen_server.call(A, 1)") == [:exit, :message]
       assert effects("def run, do: :gen_server.cast(A, 1)") == [:message]

@@ -47,8 +47,7 @@ defmodule Ineffective.Trusted do
   # {module, labels, names}. A name covers all arities unless one is given.
   # `:all` covers the functions of a module which are not listed elsewhere.
   @functions [
-    {:erlang, [],
-     ~w(! + - * / /= =/= == =:= =< < >= > ++ -- abs adler32 adler32_combine and append
+    {:erlang, [], ~w(+ - * / /= =/= == =:= =< < >= > ++ -- abs adler32 adler32_combine and append
         append_element atom_to_binary atom_to_list band binary_part binary_to_atom
         binary_to_existing_atom binary_to_float binary_to_integer binary_to_list binary_to_term
         bit_size bitstring_to_list bnot bor bsl bsr bump_reductions bxor byte_size ceil crc32
@@ -63,7 +62,7 @@ defmodule Ineffective.Trusted do
         list_to_port list_to_ref list_to_tuple make_fun make_tuple map_get map_size
         match_spec_test max md5 md5_final md5_init md5_update min not or phash phash2 pid_to_list
         port_to_list posixtime_to_universaltime ref_to_list rem round setelement size
-        split_binary subtract system_info term_to_binary term_to_iovec tl trunc tuple_size tuple_to_list
+        split_binary subtract term_to_binary term_to_iovec tl trunc tuple_size tuple_to_list
         universaltime_to_posixtime xor garbage_collect)a},
     {:erlang, [:process],
      ~w(alias cancel_timer demonitor exit_signal group_leader is_process_alive link monitor
@@ -71,9 +70,9 @@ defmodule Ineffective.Trusted do
         process_info processes register registered resume_process self spawn_request_abandon
         suspend_process system_flag system_monitor system_profile statistics unalias
         unlink unregister whereis trace trace_delivered trace_info trace_pattern seq_trace
-        seq_trace_info seq_trace_print memory)a},
+        seq_trace_info seq_trace_print memory system_info)a},
     {:erlang, [:process], [spawn: 3, spawn_link: 3, spawn_opt: 4]},
-    {:erlang, [:message], ~w(send send_after start_timer read_timer hibernate)a},
+    {:erlang, [:message], ~w(! send send_after start_timer read_timer hibernate)a},
     {:erlang, [:state], ~w(erase get get_keys put)a},
     {:erlang, [:time],
      ~w(date localtime localtime_to_universaltime monotonic_time now system_time time time_offset
