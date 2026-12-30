@@ -123,7 +123,7 @@ defmodule Ineffective.Trusted do
      ~w(at compile_pattern copy decode_unsigned encode_unsigned first last list_to_bin
         longest_common_prefix longest_common_suffix match matches part referenced_byte_size
         split)a},
-    {:lists, [], ~w(keyfind keymember keysearch member reverse)a},
+    {:lists, [], ~w(keyfind keymember keysearch member)a},
     {:maps, [],
      ~w(find from_keys from_list get is_key keys merge put remove take update values to_list
         iterator next)a},

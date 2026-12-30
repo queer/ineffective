@@ -509,7 +509,7 @@ defmodule Ineffective.Value do
   def map_payload(:list, {:many, element, improper}, acc, fun) do
     {element, acc} = fun.(element, acc)
     {improper, acc} = fun.(improper, acc)
-    {{:many, element, improper}, acc}
+    {many(element, improper), acc}
   end
 
   def map_payload(:map, {fields, other}, acc, fun) do
@@ -525,6 +525,19 @@ defmodule Ineffective.Value do
 
   def map_payload(:opaque, capabilities, acc, _fun), do: {capabilities, acc}
   def map_payload(_key, values, acc, fun), do: Enum.map_reduce(values, acc, fun)
+
+  # The tail may turn out to be a list. Its elements are those of the whole list then.
+  defp many(element, %{list: list} = improper) do
+    {more, rest} =
+      case list do
+        {:items, items} -> {join(items), none()}
+        {:many, more, rest} -> {more, rest}
+      end
+
+    many(join(element, more), improper |> Map.delete(:list) |> join(rest))
+  end
+
+  defp many(element, improper), do: {:many, element, improper}
 
   @doc "Bounds the size of a value by widening its deepest parts."
   def normalize(value, depth \\ @max_depth)

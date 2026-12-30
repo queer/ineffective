@@ -11,6 +11,13 @@ defmodule Ineffective.Primitive do
   @pure [
     {:erlang, :++, 2},
     {:erlang, :append, 2},
+    {:erlang, :--, 2},
+    {:erlang, :subtract, 2},
+    {:erlang, :max, 2},
+    {:erlang, :min, 2},
+    {:erlang, :append_element, 2},
+    {:erlang, :delete_element, 2},
+    {:erlang, :insert_element, 3},
     {:erlang, :hd, 1},
     {:erlang, :tl, 1},
     {:erlang, :element, 2},
@@ -20,9 +27,16 @@ defmodule Ineffective.Primitive do
     {:erlang, :make_fun, 3},
     {:erlang, :get_module_info, 1},
     {:erlang, :get_module_info, 2},
+    {:lists, :keysort, 2},
+    {:lists, :reverse, 1},
     {:lists, :reverse, 2},
+    {:lists, :sort, 1},
+    {:lists, :subtract, 2},
+    {:lists, :ukeysort, 2},
+    {:lists, :usort, 1},
     {:lists, :keyfind, 3},
     {:maps, :find, 2},
+    {:maps, :from_keys, 2},
     {:maps, :from_list, 1},
     {:maps, :get, 2},
     {:maps, :iterator, 1},
@@ -46,6 +60,8 @@ defmodule Ineffective.Primitive do
     {:erlang, :exit, 1},
     {:erlang, :raise, 3},
     {:erlang, :throw, 1},
+    {:lists, :sort, 2},
+    {:lists, :usort, 2},
     {:maps, :fold, 3},
     {:maps, :iterator, 2},
     {Supervisor, :init_child, 1},
@@ -82,6 +98,12 @@ defmodule Ineffective.Primitive do
 
   def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
     do: failure(state, id, raised(class, reason))
+
+  def call(state, {:lists, name, 2}, [compare, list]) when name in [:sort, :usort] do
+    element = Value.elements(list)
+    {effects, _value, state} = Call.run(state, :apply, [compare, element, element])
+    {effects, pure(:lists, name, [list]), state}
+  end
 
   # The order is an atom, or a function comparing two keys.
   def call(state, {:maps, :iterator, 2}, [map, order]) do
@@ -210,17 +232,35 @@ defmodule Ineffective.Primitive do
   ## Functions without effects
 
   defp pure(:erlang, name, [left, right]) when name in [:++, :append], do: append(left, right)
+
+  defp pure(module, name, [left, _right])
+       when module in [:erlang, :lists] and name in [:--, :subtract],
+       do: some(left)
+
+  defp pure(:erlang, name, args) when name in [:max, :min], do: Value.join(args)
+
+  defp pure(:erlang, :append_element, [tuple, new]),
+    do: map_tuple(tuple, new, &Value.tuple(&1 ++ [new]))
+
+  defp pure(:erlang, :delete_element, [_index, tuple]) do
+    map_tuple(tuple, Value.none(), fn elements ->
+      Value.tuple(List.duplicate(Value.join(elements), max(length(elements) - 1, 0)))
+    end)
+  end
+
+  defp pure(:erlang, :insert_element, [_index, tuple, new]) do
+    map_tuple(tuple, new, fn elements ->
+      Value.tuple(List.duplicate(Value.join([new | elements]), length(elements) + 1))
+    end)
+  end
+
   defp pure(:erlang, :hd, [list]), do: Value.project(list, :head)
   defp pure(:erlang, :tl, [list]), do: Value.project(list, :tail)
   defp pure(:erlang, :element, [_index, tuple]), do: Value.project(tuple, :any)
 
   defp pure(:erlang, :setelement, [_index, tuple, new]) do
-    Enum.reduce(tuple, Value.none(), fn
-      {{:tuple, _, _}, elements}, acc ->
-        elements |> Enum.map(&Value.join(&1, new)) |> Value.tuple() |> Value.join(acc)
-
-      {key, payload}, acc ->
-        Value.widen(%{key => payload}) |> Value.join(Value.widen(new)) |> Value.join(acc)
+    map_tuple(tuple, new, fn elements ->
+      elements |> Enum.map(&Value.join(&1, new)) |> Value.tuple()
     end)
   end
 
@@ -241,6 +281,13 @@ defmodule Ineffective.Primitive do
   defp pure(:erlang, :get_module_info, _args), do: Value.opaque([:dynamic])
 
   defp pure(:erlang, :map_get, [key, map]), do: get(map, key)
+  defp pure(:lists, :reverse, [list]), do: reverse(list)
+  defp pure(:lists, name, [list]) when name in [:sort, :usort], do: some(list)
+  defp pure(:lists, name, [_index, list]) when name in [:keysort, :ukeysort], do: some(list)
+
+  defp pure(:maps, :from_keys, [keys, value]),
+    do: Value.map(%{}, Value.join(Value.elements(keys), value))
+
   defp pure(:lists, :reverse, [list, tail]), do: list |> reverse() |> append(tail)
 
   defp pure(:lists, :keyfind, [_key, _index, list]),
@@ -302,6 +349,23 @@ defmodule Ineffective.Primitive do
     pair = Value.elements(list)
     [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
     Value.map(%{}, Value.join(key, value))
+  end
+
+  # Any elements of a list in any order.
+  defp some(list), do: if(list == Value.none(), do: list, else: Value.list(Value.elements(list)))
+
+  # `fun` returns a new tuple for given elements. If these are unknown, everything is merged.
+  defp map_tuple(tuple, new, fun) do
+    Enum.reduce(tuple, Value.none(), fn
+      {{:tuple, _, _}, elements}, acc ->
+        Value.join(fun.(elements), acc)
+
+      alternative, acc ->
+        [Map.new([alternative]), new]
+        |> Enum.map(&Value.widen/1)
+        |> Value.join()
+        |> Value.join(acc)
+    end)
   end
 
   defp append(left, right) do
