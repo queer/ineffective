@@ -60,6 +60,9 @@ defmodule Ineffective.Report do
       {:callbacks, _behaviour} ->
         "the callbacks of the module given by #{subject}"
 
+      op when op in [:start_children, :start_child] ->
+        "starting the children given by #{subject}"
+
       op when op in [:reach, :reach_known] ->
         "functions found in #{subject}"
     end
@@ -80,6 +83,7 @@ defmodule Ineffective.Report do
       {:key, key}, acc -> "#{inspect(key)} of #{acc}"
       :head, acc -> "the elements of #{acc}"
       :tail, acc -> "the tail of #{acc}"
+      {:type, _}, acc -> acc
       :any, acc -> "the contents of #{acc}"
       :deep, acc -> "anything in #{acc}"
     end)

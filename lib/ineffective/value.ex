@@ -54,7 +54,14 @@ defmodule Ineffective.Value do
   """
 
   @type t :: map
-  @type selector :: {:elem, non_neg_integer} | {:key, term} | :head | :tail | :any | :deep
+  @type selector ::
+          {:elem, non_neg_integer}
+          | {:key, term}
+          | :head
+          | :tail
+          | :any
+          | :deep
+          | {:type, :list | :map | :tuple}
   @type capability ::
           {:fun, Ineffective.Core.id()}
           | {:module, module}
@@ -228,14 +235,18 @@ defmodule Ineffective.Value do
   Selects a part of a value.
 
   `:any` selects all keys and values of a map or all elements of a tuple. Selecting `:tail` gives
-  the list itself if its length is unknown. Parts that do not exist are no value.
+  the list itself if its length is unknown. `{:type, type}` leaves only the alternatives of a type.
+  Parts that do not exist are no value.
   """
   @spec project(t, selector) :: t
   def project(value, selector),
     do: value |> Enum.map(&project_alternative(&1, selector)) |> join()
 
-  defp project_alternative({{:sym, root, path}, args}, selector),
-    do: %{{:sym, root, extend(path, selector)} => args}
+  defp project_alternative({{:sym, root, path}, args}, selector) do
+    if applicable?(path, selector),
+      do: %{{:sym, root, extend(path, selector)} => args},
+      else: none()
+  end
 
   defp project_alternative({{:rec, key, path}, []}, selector),
     do: %{{:rec, key, extend(path, selector)} => []}
@@ -243,6 +254,9 @@ defmodule Ineffective.Value do
   defp project_alternative({:opaque, capabilities}, _selector), do: opaque(capabilities)
 
   defp project_alternative({{:kind, :data}, []}, _selector), do: kind(:data)
+
+  defp project_alternative({key, payload}, {:type, type}),
+    do: if(type(key) == type, do: %{key => payload}, else: none())
 
   defp project_alternative({{:tuple, _, _}, elements}, {:elem, index}),
     do: Enum.at(elements, index, none())
@@ -265,10 +279,26 @@ defmodule Ineffective.Value do
 
   defp project_alternative(_alternative, _selector), do: none()
 
+  defp applicable?([{:type, type} | _], selector) do
+    case selector do
+      {:type, other} -> type == other
+      {:key, _} -> type == :map
+      {:elem, _} -> type == :tuple
+      :any -> type in [:map, :tuple]
+      selector when selector in [:head, :tail] -> type == :list
+      :deep -> true
+    end
+  end
+
+  defp applicable?(_path, _selector), do: true
+
   # Paths are stored in reverse. Unlike in a concrete list, the elements of a symbolic one are not
   # told apart: in a path, `:head` is any element and `:tail` any remaining list. Functions walking
   # recursive data would select ever deeper parts, so repeated selectors are replaced by `:deep`.
+  # A type is only needed until something else is selected, which determines it just as well.
   defp extend([:deep], _selector), do: [:deep]
+  defp extend([{:type, _} | path], selector), do: extend(path, selector)
+  defp extend(path, {:type, _} = selector), do: [selector | path]
   defp extend(_path, :deep), do: [:deep]
   defp extend([:tail | _] = path, :tail), do: path
   defp extend([:tail | path], :head), do: extend(path, :head)
@@ -276,6 +306,16 @@ defmodule Ineffective.Value do
   defp extend(path, selector) do
     if selector in path or length(path) == @max_path, do: [:deep], else: [selector | path]
   end
+
+  @doc "The type of an alternative, if it is known."
+  def type({:atom, _}), do: :atom
+  def type({:tuple, _, _}), do: :tuple
+  def type({:fun, _}), do: :fun
+  def type({:kind, :data}), do: :unknown
+  def type({:kind, kind}), do: kind
+  def type({:sym, _, [{:type, type} | _]}), do: type
+  def type(type) when type in [:list, :map], do: type
+  def type(_key), do: :unknown
 
   @doc "Selects the part of a value described by the path of a symbolic value."
   def follow(value, path), do: List.foldr(path, value, &follow_selector/2)
@@ -574,10 +614,15 @@ defmodule Ineffective.Value do
     Map.reject(value, fn
       {{:atom, _}, _} -> is_map_key(value, {:kind, :atom})
       {{:sym, _, [:deep]}, _} -> false
-      {{:sym, root, _}, _} -> is_map_key(value, {:sym, root, [:deep]})
+      {{:sym, root, path}, _} -> covered_symbol?(value, root, path)
       {key, payload} -> covered_by_opaque?(value, key, payload, binders)
     end)
   end
+
+  defp covered_symbol?(value, root, [{:type, _} | path]),
+    do: is_map_key(value, {:sym, root, path}) or covered_symbol?(value, root, path)
+
+  defp covered_symbol?(value, root, _path), do: is_map_key(value, {:sym, root, [:deep]})
 
   defp covered_by_opaque?(%{opaque: capabilities}, key, payload, binders) when key != :opaque do
     compound?(key) and

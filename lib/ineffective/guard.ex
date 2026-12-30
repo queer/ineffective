@@ -41,6 +41,68 @@ defmodule Ineffective.Guard do
     end
   end
 
+  @doc """
+  Limits the values in `env` to those for which a guard may hold.
+
+  Only type checks combined by `and` are understood.
+  """
+  @spec narrow(tuple | atom, %{term => Value.t()}) :: %{term => Value.t()}
+  def narrow({:call, _site, {:value, module}, {:value, name}, args}, env) do
+    case {Map.keys(module), Map.keys(name), args} do
+      {[{:atom, :erlang}], [{:atom, check}], [{:var, variable}]}
+      when is_map_key(@type_checks, check) and is_map_key(env, variable) ->
+        Map.update!(env, variable, &of_types(&1, @type_checks[check]))
+
+      {[{:atom, :erlang}], [{:atom, :and}], [left, right]} ->
+        narrow(right, narrow(left, env))
+
+      _ ->
+        env
+    end
+  end
+
+  # `left and right`
+  def narrow({:case, left, [_, _ | _] = clauses}, env) do
+    with {_, {:value, _}, {:value, no}} when no == %{{:atom, false} => []} <-
+           Enum.find(clauses, &selected?(&1, false)),
+         {_, {:value, _}, right} <- Enum.find(clauses, &selected?(&1, true)) do
+      narrow(right, narrow(left, env))
+    else
+      _ -> env
+    end
+  end
+
+  # `(guard) =:= true`
+  def narrow(
+        {:let, [name], guard, {:call, _, _, {:value, same}, [{:var, name}, {:value, yes}]}},
+        env
+      )
+      when is_map_key(same, {:atom, :"=:="}) and yes == %{{:atom, true} => []},
+      do: narrow(guard, env)
+
+  def narrow({:try, guard, [name], {:var, name}, _names, {:value, _}}, env),
+    do: narrow(guard, env)
+
+  def narrow(_guard, env), do: env
+
+  # A symbol for a value without parts, or with parts that depend on its type.
+  defp of_types(value, types) do
+    value
+    |> Enum.map(fn {key, payload} ->
+      case {Value.type(key), key, types} do
+        {:unknown, {:sym, _, _}, [type]} when type in [:list, :map, :tuple] ->
+          Value.project(%{key => payload}, {:type, type})
+
+        {:unknown, {:sym, _, _}, types} when types not in [[:atom], [:fun]] ->
+          Value.join(Enum.map(types, &Value.kind/1))
+
+        {type, _, _} ->
+          if type == :unknown or type in types, do: %{key => payload}, else: Value.none()
+      end
+    end)
+    |> Value.join()
+  end
+
   # Returns the value, and whether the evaluation may fail. If it always does, there is no value.
   defp eval({:value, value}, _env), do: {value, false}
 
@@ -127,7 +189,7 @@ defmodule Ineffective.Guard do
 
     results =
       for key <- Map.keys(value) do
-        type = type(key)
+        type = Value.type(key)
 
         cond do
           type == :unknown or (type in types and check in @partial_checks) -> Value.boolean()
@@ -180,7 +242,7 @@ defmodule Ineffective.Guard do
   end
 
   defp call(:tuple_size, [value]) do
-    types = value |> Map.keys() |> Enum.map(&type/1)
+    types = value |> Map.keys() |> Enum.map(&Value.type/1)
 
     if Enum.any?(types, &(&1 in [:tuple, :unknown])),
       do: {Value.kind(:integer), true},
@@ -216,20 +278,9 @@ defmodule Ineffective.Guard do
   end
 
   defp atom?(key), do: match?({:atom, _}, key)
-  defp known?(key), do: key != {:kind, :atom} and type(key) != :unknown
+  defp known?(key), do: key != {:kind, :atom} and Value.type(key) != :unknown
 
   defp negate(value) do
     Map.new(value, fn {{:atom, boolean}, payload} -> {{:atom, not boolean}, payload} end)
   end
-
-  defp type({:atom, _}), do: :atom
-  defp type({:tuple, _, _}), do: :tuple
-  defp type({:fun, _}), do: :fun
-  defp type(type) when type in [:list, :map], do: type
-
-  defp type({:kind, kind})
-       when kind in [:atom, :bitstring, :float, :integer, :pid, :port, :reference],
-       do: kind
-
-  defp type(_key), do: :unknown
 end

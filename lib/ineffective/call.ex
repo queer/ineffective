@@ -12,6 +12,8 @@ defmodule Ineffective.Call do
       {:dispatch, protocol, f}  [term | args]          protocol.f(term, args)
       {:dispatch_struct, protocol, f}  [struct_name | all_args]
       {:callbacks, behaviour}   [module]               any callback of a module
+      :start_children           [result]               children in the result of a supervisor's `init`
+      :start_child              [spec]                 the function that starts a child
       :reach                    [opaque]               any function reachable through a value
       :reach_known              []                     the same, but unknown data has no functions
 
@@ -210,6 +212,16 @@ defmodule Ineffective.Call do
     {Effects.label(:dynamic, [{@here, {:unknown, reason}}]), Value.opaque([:dynamic]), state}
   end
 
+  # The type of a symbolic value may be known, although not its parts.
+  defp resolve(
+         state,
+         {:dispatch, protocol, name},
+         {{:sym, _, [{:type, type} | _]} = key, payload},
+         args
+       )
+       when type in [:list, :tuple],
+       do: dispatch(state, protocol, type_module(key), name, [%{key => payload} | args])
+
   # An operation on a symbolic value stays latent.
   defp resolve(state, op, {{:sym, _, _}, _} = alternative, args) do
     head = Map.new([alternative])
@@ -319,7 +331,7 @@ defmodule Ineffective.Call do
         dispatch_any(state, protocol, name, all_args)
 
       _ ->
-        dispatch(state, protocol, type(alternative), name, all_args)
+        dispatch(state, protocol, type_module(elem(alternative, 0)), name, all_args)
     end
   end
 
@@ -353,6 +365,19 @@ defmodule Ineffective.Call do
   end
 
   defp resolve(state, {:callbacks, _} = op, {{:kind, :atom}, _}, _args), do: unknown(state, op)
+
+  # `{:ok, {flags, children}}`
+  defp resolve(state, :start_children, result, []) do
+    children = Value.follow(Map.new([result]), [:head, {:elem, 1}, {:elem, 1}])
+    run(state, :start_child, [children])
+  end
+
+  # The specification of a child is a map, or a tuple with the function in the same place.
+  defp resolve(state, :start_child, {key, _} = spec, []) do
+    selector = if Value.type(key) == :tuple, do: {:elem, 1}, else: {:key, :start}
+    start = Value.project(Map.new([spec]), selector)
+    run(state, :apply_mfa, for(i <- 0..2, do: Value.project(start, {:elem, i})))
+  end
 
   # Calling something else fails.
   defp resolve(state, _op, _alternative, _args), do: nothing(state)
@@ -495,22 +520,22 @@ defmodule Ineffective.Call do
 
   ## Protocols
 
-  @kinds %{
+  @types %{
     atom: Atom,
-    integer: Integer,
-    float: Float,
     bitstring: BitString,
+    float: Float,
+    fun: Function,
+    integer: Integer,
+    list: List,
+    map: Map,
     pid: PID,
     port: Port,
-    reference: Reference
+    reference: Reference,
+    tuple: Tuple
   }
 
-  defp type({{:kind, kind}, _}), do: @kinds[kind]
-  defp type({{:atom, _}, _}), do: Atom
-  defp type({{:tuple, _, _}, _}), do: Tuple
-  defp type({:list, _}), do: List
-  defp type({:map, _}), do: Map
-  defp type({{:fun, _}, _}), do: Function
+  # The name of a type in implementations of protocols.
+  defp type_module(key), do: @types[Value.type(key)]
 
   defp dispatch(state, protocol, type, name, args) do
     implementation = Module.concat(protocol, type)
@@ -908,30 +933,25 @@ defmodule Ineffective.Call do
 
         {:supervisor, [module, arg | _]} ->
           {effects, result, state} = run(state, {:remote, :init}, [module, arg])
-          # `{:ok, {flags, children}}`
-          children = Value.follow(result, [:head, {:elem, 1}, {:elem, 1}])
-          {more_effects, value, state} = start_child(state, children)
+          {more_effects, value, state} = run(state, :start_children, [result])
           {Effects.join(effects, more_effects), value, state}
 
         {:child, [spec | _]} ->
-          start_child(state, spec)
+          run(state, :start_child, [spec])
 
         # Also accepts a module, alone or with an argument, which has a function for this.
         {:any_child, [spec | _]} ->
           supervisor = Value.atom(Supervisor)
           args = [supervisor, spec, Value.from_term([])]
           {effects, child, state} = run(state, {:remote, :child_spec}, args)
-          {more_effects, value, state} = start_child(state, Value.join(spec, child))
+
+          {more_effects, value, state} =
+            run(state, :start_child, [Value.join(spec, child)])
+
           {Effects.join(effects, more_effects), value, state}
       end
 
     {isolate(effects, where), value, state}
-  end
-
-  # The specification of a child is a map, or a tuple with the function in the same place.
-  defp start_child(state, spec) do
-    start = Value.join(Value.project(spec, {:key, :start}), Value.project(spec, {:elem, 1}))
-    run(state, :apply_mfa, for(i <- 0..2, do: Value.project(start, {:elem, i})))
   end
 
   # Exceptions do not leave the process they are raised in.

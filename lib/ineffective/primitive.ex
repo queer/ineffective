@@ -67,12 +67,14 @@ defmodule Ineffective.Primitive do
     {Enum, :sort, 1},
     {Enum, :sort, 2},
     {Supervisor, :init_child, 1},
+    {Supervisor, :child_spec, 2},
     {Kernel, :struct, 2},
     {Kernel, :struct!, 2},
     # Reads a field written as `x.y`, for which `x` may also be a module.
     {:elixir_erl_pass, :no_parens_remote, 2}
   ]
 
+  @child_fields [:id, :start, :restart, :shutdown, :type, :modules, :significant]
   @orders [{:atom, :asc}, {:atom, :desc}]
 
   @primitives MapSet.new(@pure ++ @effectful)
@@ -157,6 +159,28 @@ defmodule Ineffective.Primitive do
       Map.reject(child, &(match?({{:atom, _}, _}, &1) or match?({{:tuple, 2, _}, _}, &1)))
 
     {Effects.join(effects, more_effects), Value.join([spec, default, specified]), state}
+  end
+
+  # Folds over the overrides, so that every field could have the value of any other.
+  def call(state, {Supervisor, :child_spec, 2} = id, [child, overrides]) do
+    {effects, spec, state} = Call.invoke(state, {Supervisor, :init_child, 1}, [child])
+
+    {spec, valid?} =
+      Enum.reduce(Value.elements(overrides), {spec, true}, fn override, {spec, valid?} ->
+        override = Map.new([override])
+        value = Value.project(override, {:elem, 1})
+
+        case Map.keys(Value.project(override, {:elem, 0})) do
+          [{:atom, key}] when key in @child_fields ->
+            {Value.join(spec, Value.put_key(spec, {:key, key}, value)), valid?}
+
+          _ ->
+            {Value.join(spec, Value.put_key(spec, :any, value)), false}
+        end
+      end)
+
+    invalid = if valid?, do: [], else: [{:raise, ArgumentError}]
+    {Effects.join(effects, Call.labels(invalid, id)), spec, state}
   end
 
   # `module.function` without parentheses is deprecated for modules in variables. It is supported

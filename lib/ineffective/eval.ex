@@ -281,6 +281,7 @@ defmodule Ineffective.Eval do
   defp clauses([{patterns, guard, body} | rest], subjects, env, result, state) do
     with {certainty, clause_env} <- match_all(patterns, subjects, env),
          holds when holds != :no <- Guard.check(guard, clause_env) do
+      clause_env = if holds == :maybe, do: Guard.narrow(guard, clause_env), else: clause_env
       {value, state} = eval(body, clause_env, state)
       result = Value.join(result, value)
 
