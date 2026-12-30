@@ -64,12 +64,16 @@ defmodule Ineffective.Primitive do
     {:lists, :usort, 2},
     {:maps, :fold, 3},
     {:maps, :iterator, 2},
+    {Enum, :sort, 1},
+    {Enum, :sort, 2},
     {Supervisor, :init_child, 1},
     {Kernel, :struct, 2},
     {Kernel, :struct!, 2},
     # Reads a field written as `x.y`, for which `x` may also be a module.
     {:elixir_erl_pass, :no_parens_remote, 2}
   ]
+
+  @orders [{:atom, :asc}, {:atom, :desc}]
 
   @primitives MapSet.new(@pure ++ @effectful)
 
@@ -103,6 +107,24 @@ defmodule Ineffective.Primitive do
     element = Value.elements(list)
     {effects, _value, state} = Call.run(state, :apply, [compare, element, element])
     {effects, pure(:lists, name, [list]), state}
+  end
+
+  # Its own merge sort for whatever is not a list is too complex to keep track of the elements.
+  def call(state, {Enum, :sort, _}, [enumerable | sorter]) do
+    {effects, list, state} = Call.invoke(state, {Enum, :to_list, 1}, [enumerable])
+    element = Value.elements(list)
+
+    # A function, a module, or `{:asc | :desc, module}`.
+    sorter = Value.join(sorter)
+    module = sorter |> Value.join(Value.project(sorter, {:elem, 1})) |> Map.drop(@orders)
+
+    {function_effects, _value, state} = Call.run(state, :apply, [sorter, element, element])
+
+    {module_effects, _value, state} =
+      Call.run(state, {:remote, :compare}, [module, element, element])
+
+    effects = effects |> Effects.join(function_effects) |> Effects.join(module_effects)
+    {effects, some(list), state}
   end
 
   # The order is an atom, or a function comparing two keys.
