@@ -494,6 +494,17 @@ defmodule Ineffective.Value do
   @doc "Forgets everything but the capabilities."
   def widen(value), do: opaque(capabilities(value))
 
+  @doc """
+  Forgets the structure of a value, unless it can only be one of some functions.
+
+  Calling one of these would also mean to call everything it captured otherwise.
+  """
+  def flatten(value) do
+    if Enum.all?(value, &match?({{:fun, _}, _}, &1)),
+      do: Map.new(value, fn {fun, captured} -> {fun, Enum.map(captured, &widen/1)} end),
+      else: widen(value)
+  end
+
   ## Normalization
 
   # Creates an alternative that may contain itself. Inner occurrences of `key` are merged into

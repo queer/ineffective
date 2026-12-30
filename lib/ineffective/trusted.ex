@@ -318,6 +318,7 @@ defmodule Ineffective.Trusted do
     {Task.Supervised, [:process, :message], :all},
     {Task.Supervisor, [:process, :message, :exit], ~w(async async_nolink start_child)a},
     {DynamicSupervisor, [:process, :message, :exit], ~w(start_child)a},
+    {Supervisor, [:process, :message, :exit], ~w(start_child)a},
     # The default ports are configuration, which is set by the application starting Elixir.
     {URI, [], [default_port: 1]},
     # Reads a field written as `map.field()`, and warns that this is deprecated.
@@ -482,6 +483,7 @@ defmodule Ineffective.Trusted do
     {:supervisor, :start_link, 3} => {:spawn, :supervisor, 1},
     {:supervisor, :start_child, 2} => {:spawn, :child, 1},
     {DynamicSupervisor, :start_child, 2} => {:spawn, :any_child, 1},
+    {Supervisor, :start_child, 2} => {:spawn, :any_child, 1},
     {:gen, :start, 5} => {:spawn, {:callbacks, :gen}, 2},
     {:gen, :start, 6} => {:spawn, {:callbacks, :gen}, 3},
     {Agent, :start, 3} => {:spawn, :mfa, 0},

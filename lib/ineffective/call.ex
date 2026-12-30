@@ -131,7 +131,7 @@ defmodule Ineffective.Call do
 
     cond do
       state.runs >= @max_simplified_runs ->
-        args = Enum.map(args, &Value.widen/1)
+        args = Enum.map(args, &Value.flatten/1)
         key = {op, length(args)}
         shared = Enum.zip_with(args, Map.get(state.shared, key, args), &Value.join/2)
         {shared, put_in(state.shared[key], shared)}
@@ -193,7 +193,7 @@ defmodule Ineffective.Call do
 
   defp extend({previous_effects, previous_value}, {effects, value}, widen?) do
     value = previous_value |> Value.join(value) |> Value.normalize()
-    {Effects.join(previous_effects, effects), if(widen?, do: Value.widen(value), else: value)}
+    {Effects.join(previous_effects, effects), if(widen?, do: Value.flatten(value), else: value)}
   end
 
   # Runs `fun` for all elements and joins the outcomes.
@@ -363,6 +363,9 @@ defmodule Ineffective.Call do
     children = Value.follow(Map.new([result]), [:head, {:elem, 1}, {:elem, 1}])
     run(state, :start_child, [children])
   end
+
+  # Arguments for the function that was given when starting the supervisor.
+  defp resolve(state, :start_child, {:list, _}, []), do: unknown(state, :child)
 
   # The specification of a child is a map, or a tuple with the function in the same place.
   defp resolve(state, :start_child, {key, _} = spec, []) do
@@ -1125,7 +1128,7 @@ defmodule Ineffective.Call do
   defp fixpoint(call, previous, steps, state) do
     {value, state} = call.(previous, state)
     value = previous |> Value.join(value) |> Value.normalize()
-    value = if steps > 0, do: value, else: Value.widen(value)
+    value = if steps > 0, do: value, else: Value.flatten(value)
 
     if value == previous, do: {value, state}, else: fixpoint(call, value, steps - 1, state)
   end

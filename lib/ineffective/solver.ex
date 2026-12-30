@@ -132,7 +132,7 @@ defmodule Ineffective.Solver do
     settled = bound(joined, &Value.normalize/1)
     # A summary which does not grow anymore keeps its structure, however long that took.
     widen? = updates > @max_updates and not same?(settled, previous)
-    summary = if widen?, do: bound(joined, &Value.widen/1), else: settled
+    summary = if widen?, do: bound(joined, &Value.flatten/1), else: settled
 
     if is_map_key(solver.summaries, key) and same?(summary, previous) do
       solver

@@ -67,6 +67,14 @@ defmodule Ineffective.CacheTest do
     refute {{App, :run, 0}, :io} in check(unknown, path)
   end
 
+  test "new modules with a generated function are noticed", %{path: path} do
+    code = "defmodule App do\ndef run, do: Process.get(:a).__unusual__()\nend\n"
+    other = "defmodule Other do\ndef __unusual__, do: IO.puts(1)\nend"
+    assert {{App, :run, 0}, :dynamic} in check(code, path)
+    assert {{App, :run, 0}, :io} in check(code <> other, path)
+    assert {{App, :run, 0}, :dynamic} in check(code, path)
+  end
+
   test "changed assumptions are noticed", %{path: path} do
     check(@code, path)
     assert check(@code, path, [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]

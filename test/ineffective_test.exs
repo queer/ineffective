@@ -770,6 +770,190 @@ defmodule IneffectiveTest do
     end
   end
 
+  describe "telemetry" do
+    test "is an effect of its own, as handlers are not known" do
+      # Only the name matters, the library is not needed.
+      telemetry = "defmodule :telemetry do\ndef execute(_, _, _), do: :ok\nend"
+      assert effects("def run, do: :telemetry.execute([:a], %{}, %{})", telemetry) == [:telemetry]
+    end
+  end
+
+  describe "supervisors" do
+    @worker """
+    defmodule Worker do
+      use GenServer
+      def start_link(x), do: GenServer.start_link(__MODULE__, x)
+      def init(x), do: {:ok, IO.puts(x)}
+    end
+    """
+
+    @started [:exit, :io, :message, :process]
+
+    test "have the effects of starting their children" do
+      for children <- [
+            "[Worker]",
+            "[{Worker, 1}]",
+            "[%{id: 1, start: {Worker, :start_link, [1]}}]",
+            "[Supervisor.child_spec({Worker, 1}, id: 2)]"
+          ] do
+        code = "def run, do: Supervisor.start_link(#{children}, strategy: :one_for_one)"
+        assert effects(code, @worker) == @started, children
+      end
+    end
+
+    test "defined as a module" do
+      supervisor = """
+      defmodule Sup do
+        use Supervisor
+        def init(_), do: Supervisor.init([Worker], strategy: :one_for_one)
+      end
+      """
+
+      assert effects("def run, do: Supervisor.start_link(Sup, 1)", @worker <> supervisor) ==
+               @started
+    end
+
+    test "started later on" do
+      assert effects("def run(s), do: Supervisor.start_child(s, Worker)", @worker, {:run, 1}) ==
+               @started
+
+      code = "def run(s), do: DynamicSupervisor.start_child(s, Worker)"
+      assert effects(code, @worker, {:run, 1}) == @started
+
+      for module <- ["Supervisor", ":supervisor"] do
+        code = "def run(s), do: #{module}.start_child(s, [1])"
+        assert :dynamic in effects(code, "", {:run, 1}), module
+      end
+    end
+
+    test "of unknown children are dynamic" do
+      code = "def run, do: Supervisor.start_link(Process.get(:a), strategy: :one_for_one)"
+      assert :dynamic in effects(code)
+    end
+
+    test "options replace parts of a child specification" do
+      code = "def run, do: Supervisor.child_spec({Worker, 1}, "
+      assert effects(code <> "id: 2)", @worker) == []
+      assert effects(code <> "other: 2)", @worker) == [:raise]
+    end
+  end
+
+  describe "types checked by guards" do
+    test "limit what a clause gets" do
+      code = """
+      def run, do: go(%{a: &IO.puts/1})
+      defp go(x) when is_list(x), do: Enum.each(x, & &1.(1))
+      defp go(x) when is_map(x), do: 1
+      """
+
+      assert effects(code) == []
+    end
+
+    test "limit what the following clauses get" do
+      code = """
+      defp go(x) when is_map(x), do: 1
+      defp go(x) when is_tuple(x), do: 1
+      defp go(x), do: Enum.each(x, & &1.(1))
+      """
+
+      assert effects("def run, do: go({&IO.puts/1})\n" <> code) == []
+      assert effects("def run, do: go([&IO.puts/1])\n" <> code) == [:io]
+    end
+
+    test "only if nothing else is checked" do
+      code = """
+      def run, do: go([&IO.puts/1], 1)
+      defp go(x, 0) when is_list(x), do: 1
+      defp go(x, _), do: Enum.each(x, & &1.(1))
+      """
+
+      assert effects(code) == [:io]
+
+      code = """
+      def run(y), do: go([&IO.puts/1], y)
+      defp go(x, y) when is_list(x) and y > 1, do: 1
+      defp go(x, _), do: Enum.each(x, & &1.(1))
+      """
+
+      assert effects(code, "", {:run, 1}) == [:io]
+    end
+
+    test "streams made of functions are still called" do
+      code = """
+      def run, do: go(Stream.map([1], &IO.puts/1))
+      defp go(x) when is_list(x), do: 1
+      defp go(x), do: Enum.to_list(x)
+      """
+
+      assert effects(code) == [:io]
+    end
+  end
+
+  describe "values which are too deep to keep track of" do
+    test "may be what a function returned" do
+      for {wrap, unwrap} <- [
+            {"%{a: %{b: %{c: %{d: %{e: %{g: f.(1)}}}}}}", "x.a.b.c.d.e.g.()"},
+            {"{{{{{{{f.(1)}}}}}}}", "({{{{{{{f}}}}}}} = x; f.())"}
+          ] do
+        code = """
+        def run, do: go(fn x -> fn -> IO.puts(x) end end)
+        defp go(f), do: call(#{wrap})
+        defp call(x), do: #{unwrap}
+        """
+
+        assert effects(code) == [:io], wrap
+      end
+    end
+  end
+
+  describe "generated functions" do
+    test "of an unknown module are those of any module that has them" do
+      schema = "defmodule Schema do\ndef __unusual__(x), do: IO.puts(x)\nend"
+      code = "def run(m), do: go([m | :ets.tab2list(:a)])\ndefp go([m | _]), do: m.__unusual__(1)"
+      assert :io in effects(code, schema, {:run, 1})
+      assert effects("def run, do: hd(:ets.tab2list(:a)).__unusual__(1)", schema) == [:io, :state]
+    end
+
+    test "of structs all do the same" do
+      assert effects("def run, do: hd(:ets.tab2list(:a)).__struct__()") == [:state]
+
+      code = """
+      def run, do: hd(:ets.tab2list(:a)).__struct__(Stream.map([a: 1], &IO.inspect/1))
+      """
+
+      assert effects(code) == [:io, :state]
+      assert :dynamic in effects("def run, do: hd(:ets.tab2list(:a)).__struct__().a.()")
+    end
+  end
+
+  describe "sorting and folding" do
+    test "keep the elements" do
+      loud = "(fn -> IO.puts(1) end)"
+
+      for expression <- [
+            "Enum.sort([#{loud}])",
+            "Enum.sort(MapSet.new([#{loud}]), :desc)",
+            ":lists.reverse([#{loud}])",
+            ":maps.fold(fn _, v, a -> [v | a] end, [], %{a: #{loud}})"
+          ] do
+        assert effects("def run, do: hd(#{expression}).()") == [:io], expression
+      end
+    end
+
+    test "call the function they are given" do
+      assert effects("def run, do: Enum.sort([1, 2], fn a, b -> IO.puts(a) && a < b end)") == [
+               :io
+             ]
+
+      assert effects("def run, do: :maps.fold(fn _, v, _ -> IO.puts(v) end, 1, %{a: 1})") == [:io]
+
+      by = "defmodule By do\ndef compare(a, _), do: IO.puts(a) && :lt\nend"
+      assert effects("def run, do: Enum.sort([1, 2], By)", by) == [:io]
+      assert effects("def run, do: Enum.sort([1, 2], {:desc, By})", by) == [:io]
+      assert effects("def run, do: Enum.sort([1, 2], :desc)") == []
+    end
+  end
+
   describe "options" do
     test "effects can be assumed" do
       modules = compile("defmodule Sample do\ndef run, do: Missing.go()\nend")

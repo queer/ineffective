@@ -56,6 +56,7 @@ $ mix ineffective --explain "Shop.*"
 | `:time` | clocks, sleeping |
 | `:random` | randomness, unique references |
 | `:code` | loading or evaluating code |
+| `:telemetry` | running handlers of `:telemetry` events, whatever these do |
 | `:raise`, `:throw`, `:exit` | exceptions raised on purpose and not caught |
 | `:dynamic` | cannot be determined |
 
@@ -70,6 +71,8 @@ effect is denied, unless a rule lists it. See `Ineffective.Policy`.
   of the function it is given, separately for every caller.
 - Modules in variables, arguments, attributes and structs, `apply/3`, and `apply(Known, name, args)`
   with an unknown name.
+- Supervisors: starting one has the effects of starting its children, if these are written in the
+  code.
 - Protocols: the implementation for a known type, otherwise all that could be meant.
 - `try`, `catch`, `rescue`: a caught exception is no effect. `rescue KeyError` only catches what is
   known to be a `KeyError`.
@@ -112,6 +115,10 @@ A result is wrong if one of these does not hold:
   `Access` implementations and registries in `{:via, module, name}` which are not known.
 - `GenServer.call/2` and similar only have the effects of talking to a process, such as `:message`.
   What the server does in response is not attributed to the caller.
+- Handlers of `:telemetry` events are attached at run time. Emitting an event has the effect
+  `:telemetry`, which does not include what they do.
+- A function like `__schema__/1`, called on an unknown module, belongs to one of the modules that are
+  there when checking.
 - A handler does not pass `:erlang.raise/3` either what it caught or some unknown exception. The type
   of the latter is missed, which matters if an outer `rescue` selects by type.
 
@@ -120,7 +127,6 @@ Also:
 - Failures any expression can have are not tracked, such as a failed match, or an error raised by
   Elixir and OTP for an invalid argument. Their functions ending in `!` do have the effect `:raise`.
 - `File.stream!/1` and `IO.stream/0` have their effects where the stream is created.
-- Starting a supervisor is `:dynamic`, as its children are only known at run time.
 - Macros are not checked, but the code they generate is.
 - Modules compiled without debug info are `:dynamic`. Mix includes it by default.
 
@@ -135,9 +141,9 @@ Ecto's query planner takes minutes the first time.
 
 All public functions of Phoenix, LiveView, Plug, Ecto with its adapters, Oban, Req and the libraries
 they use have been analysed without assumptions: 27 applications with about 6,200 functions. Most
-take seconds, the ones calling Ecto's or Finch's internals up to five minutes. 31% of the functions
-are `:dynamic`, mainly because of telemetry handlers, adapters chosen at run time, native code and
-macro helpers.
+take seconds, the ones calling Ecto's or Finch's internals up to four minutes. 26% of the functions
+are `:dynamic`, mainly because of functions and modules kept in processes or ETS, adapters and types
+chosen at run time, native code and macro helpers.
 
 ## Development
 
