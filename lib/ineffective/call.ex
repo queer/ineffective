@@ -53,7 +53,7 @@ defmodule Ineffective.Call do
   @type outcome :: {Effects.t(), Value.t(), t}
 
   # How many calls passed as arguments may be nested while resolving a single call.
-  @max_depth 24
+  @max_depth 16
 
   # How often a function may be called by itself, by means of callbacks, before its arguments are
   # simplified.
