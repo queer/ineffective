@@ -139,6 +139,10 @@ defmodule Ineffective.Trusted do
     {JSON, [], [decode: 1]},
     {:zlib, [], ~w(compress crc32_combine gunzip gzip uncompress unzip zip)a},
     {:zlib, [:state], :all},
+    # With two arguments, these can use a context, which keeps parameters and unfinished data.
+    {:zstd, [], [compress: 1, decompress: 1]},
+    {:zstd, [], ~w(dict get_dict_id get_frame_header)a},
+    {:zstd, [:state], :all},
     {:ets, [], ~w(fun2ms is_compiled_ms match_spec_compile match_spec_run match_spec_run_r)a},
     {:ets, [:state],
      ~w(all delete delete_all_objects delete_object first first_lookup give_away info insert
@@ -348,7 +352,18 @@ defmodule Ineffective.Trusted do
   # Atoms which are no modules, but often occur where one is optional. The last ones are removed
   # modules which `Enum` still supports as an argument.
   # `Plug.MissingAdapter` stands for a connection that does not exist.
-  @not_modules [nil, true, false, :asc, :desc, :Dict, :HashDict, :HashSet, Plug.MissingAdapter]
+  @not_modules [
+    nil,
+    :undefined,
+    true,
+    false,
+    :asc,
+    :desc,
+    :Dict,
+    :HashDict,
+    :HashSet,
+    Plug.MissingAdapter
+  ]
 
   # Effects a module or function only uses internally, which cannot be observed from the outside.
   # `Enum.max/2` and others use a unique reference to recognize the first element. `maps` marks
