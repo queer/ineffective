@@ -436,6 +436,12 @@ defmodule Ineffective.Call do
 
   defp callable?(_state, _op, _module, _arity), do: true
 
+  # What `defstruct` generates is the same for all structs, but for the default values.
+  defp unknown_module(state, {:remote, :__struct__}, args) when length(args) in 0..1 do
+    {effects, value, state} = remote(state, Time, :__struct__, args)
+    {effects, Value.widen(Value.join(value, Value.opaque([:dynamic]))), state}
+  end
+
   # Functions like `__schema__/1` are generated, and only exist in modules of a certain kind. As all
   # code is known when checking, the module is one of these.
   defp unknown_module(state, {:remote, name}, args) when name != :__info__ do
