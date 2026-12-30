@@ -121,7 +121,6 @@ defmodule Ineffective.Solver do
   defp update(solver, key, effects, value) do
     previous = Map.get(solver.summaries, key, %{effects: Effects.none(), value: Value.none()})
     updates = Map.get(solver.updates, key, 0)
-    bound = if updates > @max_updates, do: &Value.widen/1, else: &Value.normalize/1
 
     joined = Effects.join(previous.effects, effects)
     crowded? = key in solver.crowded or Call.too_many_latent?(joined)
@@ -129,13 +128,13 @@ defmodule Ineffective.Solver do
     crowded = if crowded?, do: MapSet.put(solver.crowded, key), else: solver.crowded
     solver = %{solver | updates: Map.put(solver.updates, key, updates + 1), crowded: crowded}
 
-    summary = %{
-      effects: bound_latent(joined, bound),
-      value: bound.(Value.join(previous.value, value))
-    }
+    joined = %{effects: joined, value: Value.join(previous.value, value)}
+    settled = bound(joined, &Value.normalize/1)
+    # A summary which does not grow anymore keeps its structure, however long that took.
+    widen? = updates > @max_updates and not same?(settled, previous)
+    summary = if widen?, do: bound(joined, &Value.widen/1), else: settled
 
-    if is_map_key(solver.summaries, key) and summary.value == previous.value and
-         Effects.equal?(summary.effects, previous.effects) do
+    if is_map_key(solver.summaries, key) and same?(summary, previous) do
       solver
     else
       outdated = Map.get(solver.dependents, key, MapSet.new())
@@ -148,6 +147,9 @@ defmodule Ineffective.Solver do
     end
   end
 
+  defp same?(summary, previous),
+    do: summary.value == previous.value and Effects.equal?(summary.effects, previous.effects)
+
   defp add_dependencies(solver, key, depends) do
     dependents =
       for dependency <- depends, reduce: solver.dependents do
@@ -158,13 +160,13 @@ defmodule Ineffective.Solver do
     %{solver | dependents: dependents}
   end
 
-  defp bound_latent(effects, bound) do
+  defp bound(%{effects: effects, value: value}, fun) do
     latent =
       Map.new(effects.latent, fn {key, {args, origin}} ->
-        {key, {Enum.map(args, bound), origin}}
+        {key, {Enum.map(args, fun), origin}}
       end)
 
-    %{effects | latent: latent}
+    %{effects: %{effects | latent: latent}, value: fun.(value)}
   end
 
   defp summarize(state, {:reach, id}), do: Call.reach_summary(state, id)
@@ -201,17 +203,20 @@ defmodule Ineffective.Solver do
   defp refine_opaque(_beam, _id, value), do: value
 
   defp observable(beam, {module, name, _} = id, labels) do
-    labels = Map.drop(labels, Trusted.encapsulated(module, name))
+    labels = Effects.drop(labels, Trusted.encapsulated(module, name))
 
     cond do
       not Beam.standard?(beam, module) ->
         labels
 
-      bang?(name) ->
-        Map.put_new(labels, :raise, [{Beam.function(beam, id).site, {:erlang, :error, 1}}])
+      not bang?(name) ->
+        Effects.drop(labels, [:raise])
+
+      Enum.any?(Map.keys(labels), &(&1 == :raise or match?({:raise, _}, &1))) ->
+        labels
 
       true ->
-        Map.delete(labels, :raise)
+        Map.put(labels, :raise, [{Beam.function(beam, id).site, {:erlang, :error, 1}}])
     end
   end
 

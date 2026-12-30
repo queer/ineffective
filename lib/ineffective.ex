@@ -61,7 +61,7 @@ defmodule Ineffective do
     with_beam(options, fn beam, assumed ->
       functions = Enum.filter(functions, &Beam.function?(beam, &1))
       %{summaries: summaries} = Solver.run(beam, functions, assumed)
-      Map.new(functions, &{&1, summaries[&1].effects})
+      Map.new(functions, &{&1, Effects.forget_types(summaries[&1].effects)})
     end)
   end
 
@@ -88,7 +88,7 @@ defmodule Ineffective do
 
       violations =
         for id <- functions,
-            {effect, origin} <- summaries[id].effects.labels,
+            {effect, origin} <- Effects.forget_types(summaries[id].effects).labels,
             {:denied, rule} <- [Policy.check(rules, id, effect)] do
           site = blame(id, effect, origin, rules)
           %{function: id, effect: effect, rule: rule, origin: origin, site: site}

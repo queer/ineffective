@@ -13,6 +13,7 @@ defmodule Ineffective.Call do
       {:dispatch_struct, protocol, f}  [struct_name | all_args]
       {:callbacks, behaviour}   [module]               any callback of a module
       :reach                    [opaque]               any function reachable through a value
+      :reach_known              []                     the same, but unknown data has no functions
 
   The first argument is processed one alternative at a time. Where it is known, the call is
   resolved. Where it depends on a parameter, the call becomes a latent effect with a symbolic
@@ -52,7 +53,7 @@ defmodule Ineffective.Call do
   @type outcome :: {Effects.t(), Value.t(), t}
 
   # How many calls passed as arguments may be nested while resolving a single call.
-  @max_depth 12
+  @max_depth 24
 
   # How often a function may be called by itself, by means of callbacks, before its arguments are
   # simplified.
@@ -220,6 +221,9 @@ defmodule Ineffective.Call do
 
   defp resolve(state, :reach, {:opaque, capabilities}, [available]),
     do: reach(state, capabilities, Value.capabilities(available))
+
+  defp resolve(state, :reach_known, {:opaque, capabilities}, []),
+    do: reach_known(state, capabilities)
 
   defp resolve(state, op, {:opaque, capabilities}, args)
        when op == :apply_mfa or elem(op, 0) in [:remote, :callbacks],
@@ -547,6 +551,24 @@ defmodule Ineffective.Call do
     end
   end
 
+  # Whatever is passed to a built-in function that may call it, or send it to a process that does. This
+  # is mostly data, which would be `:dynamic` if anything unknown was taken for a function.
+  defp reach_known(state, capabilities) do
+    {parameters, known} =
+      capabilities |> MapSet.delete(:dynamic) |> Enum.split_with(&match?({:param, _}, &1))
+
+    {effects, value, state} = reach(state, MapSet.new(known), MapSet.new())
+    origin = [{@here, {:latent, :reach}}]
+
+    effects =
+      for {:param, index} <- parameters, reduce: effects do
+        effects ->
+          Effects.join(effects, Effects.latent(:reach_known, Value.param(index), [], origin))
+      end
+
+    {effects, value, state}
+  end
+
   defp run_reach(state, callable, available) do
     closure = %{
       callable: callable,
@@ -676,6 +698,7 @@ defmodule Ineffective.Call do
   end
 
   defp use_of_available(op) when op in [:apply, :reach], do: :anything
+  defp use_of_available(:reach_known), do: :known
 
   # Other protocol implementations are part of the summary, see `dispatch_any/4`.
   defp use_of_available({op, protocol, _name}) when op in [:dispatch, :dispatch_struct],
@@ -734,7 +757,7 @@ defmodule Ineffective.Call do
 
     {reached, _, state} =
       if entry.calls_arguments != nil,
-        do: reach(state, MapSet.delete(capabilities, :dynamic), MapSet.new()),
+        do: reach_known(state, capabilities),
         else: nothing(state)
 
     reached = isolate(reached, entry.calls_arguments)
@@ -850,7 +873,7 @@ defmodule Ineffective.Call do
     {[head | op_args], state} =
       Enum.map_reduce([head | op_args], state, &substitute(&1, args, %{}, &2))
 
-    head = if op == :reach, do: Value.widen(head), else: head
+    head = if op in [:reach, :reach_known], do: Value.widen(head), else: head
     {effects, _value, state} = run(state, op, [head | op_args])
     {trace(effects, origin, handled), state}
   end

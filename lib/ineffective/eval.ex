@@ -7,7 +7,7 @@ defmodule Ineffective.Eval do
   effects of all calls.
   """
 
-  alias Ineffective.{Beam, Call, Effects, Primitive, Trusted, Value}
+  alias Ineffective.{Beam, Call, Effects, Guard, Primitive, Trusted, Value}
 
   @doc "Computes the summary of a function, given the summaries in `call_state`."
   @spec summary(Call.t(), Ineffective.Core.function_ir()) :: Call.outcome()
@@ -159,7 +159,12 @@ defmodule Ineffective.Eval do
           class not in uncaught,
           do: label
 
-    state = add(state, Effects.join(Effects.handle(tried, caught), handled))
+    {types, state} =
+      if :raise in caught,
+        do: {[], state},
+        else: caught_types(Effects.raised_types(tried), handler_names, handler, env, state)
+
+    state = add(state, Effects.join(Effects.handle(tried, caught ++ types), handled))
     {value, state} = eval(body, bind(env, names, value), state)
     {Value.join(value, handled_value), state}
   end
@@ -198,23 +203,38 @@ defmodule Ineffective.Eval do
   ## Exceptions
 
   # Handlers match on the class of an exception, and raise it again if no clause matches. They are
-  # evaluated once per class to find out for which ones this can happen.
+  # evaluated once per class to find out for which ones this can happen. If some errors are not
+  # caught, `caught_types/5` does the same for every type of exception that is raised.
   defp handle(classes, names, handler, env, state) do
-    [class_name, reason_name | rest] = names
-
     for class <- classes, reduce: {Value.none(), Effects.none(), [], state} do
       {value, effects, uncaught, state} ->
-        caught = %{{:caught, reason_name, class} => []}
-        env = Map.put(env, class_name, Value.atom(class))
-        env = Map.put(env, reason_name, Value.join(caught, Value.opaque([:dynamic])))
-        env = for name <- rest, into: env, do: {name, caught}
+        {more_value, more_effects, rethrown?, state} =
+          handle(class, Value.opaque([:dynamic]), names, handler, env, state)
 
-        {more_value, more_effects, state} = isolated(handler, env, state)
-
-        {rethrown?, more_effects} = Effects.pop_label(more_effects, {:rethrow, reason_name})
         uncaught = if rethrown?, do: [class | uncaught], else: uncaught
         {Value.join(value, more_value), Effects.join(effects, more_effects), uncaught, state}
     end
+  end
+
+  # Other effects of the handler are not of interest, as they are found by `handle/5`.
+  defp caught_types(types, names, handler, env, state) do
+    Enum.flat_map_reduce(types, state, fn {:raise, module} = type, state ->
+      fields = %{__struct__: Value.atom(module), __exception__: Value.atom(true)}
+      exception = Value.map(fields, Value.opaque([:dynamic]))
+      {_, _, rethrown?, state} = handle(:error, exception, names, handler, env, state)
+      {if(rethrown?, do: [], else: [type]), state}
+    end)
+  end
+
+  defp handle(class, reason, [class_name, reason_name | rest], handler, env, state) do
+    caught = %{{:caught, reason_name, class} => []}
+    env = Map.put(env, class_name, Value.atom(class))
+    env = Map.put(env, reason_name, Value.join(caught, reason))
+    env = for name <- rest, into: env, do: {name, caught}
+
+    {value, effects, state} = isolated(handler, env, state)
+    {rethrown?, effects} = Effects.pop_label(effects, {:rethrow, reason_name})
+    {value, effects, rethrown?, state}
   end
 
   defp primop(state, _site, :match_fail, _args), do: {Value.none(), state}
@@ -258,24 +278,23 @@ defmodule Ineffective.Eval do
 
   defp clauses([], _subjects, _env, result, state), do: {result, state}
 
-  defp clauses([{patterns, always?, body} | rest], subjects, env, result, state) do
-    case match_all(patterns, subjects, env) do
-      :no ->
-        clauses(rest, subjects, env, result, state)
+  defp clauses([{patterns, guard, body} | rest], subjects, env, result, state) do
+    with {certainty, clause_env} <- match_all(patterns, subjects, env),
+         holds when holds != :no <- Guard.check(guard, clause_env) do
+      {value, state} = eval(body, clause_env, state)
+      result = Value.join(result, value)
 
-      {certainty, clause_env} ->
-        {value, state} = eval(body, clause_env, state)
-        result = Value.join(result, value)
-
-        cond do
-          not always? -> clauses(rest, subjects, env, result, state)
-          certainty == :yes -> {result, state}
-          true -> clauses(rest, exclude(patterns, subjects), env, result, state)
-        end
+      case {certainty, holds} do
+        {:yes, :yes} -> {result, state}
+        {:maybe, :yes} -> clauses(rest, exclude(patterns, subjects), env, result, state)
+        {_, :maybe} -> clauses(rest, subjects, env, result, state)
+      end
+    else
+      :no -> clauses(rest, subjects, env, result, state)
     end
   end
 
-  # An atom matched by a clause without a guard cannot reach the following ones.
+  # An atom matched by a clause whose guard holds cannot reach the following ones.
   defp exclude([{:const, atom}], [subject]) when is_atom(atom),
     do: [Map.delete(subject, {:atom, atom})]
 

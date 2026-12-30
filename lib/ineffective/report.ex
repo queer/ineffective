@@ -60,7 +60,7 @@ defmodule Ineffective.Report do
       {:callbacks, _behaviour} ->
         "the callbacks of the module given by #{subject}"
 
-      :reach ->
+      op when op in [:reach, :reach_known] ->
         "functions found in #{subject}"
     end
   end

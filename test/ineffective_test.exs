@@ -518,6 +518,35 @@ defmodule IneffectiveTest do
     end
   end
 
+  describe "messages" do
+    test "of unknown content do not contain functions" do
+      wrapper = "def call(x), do: :gen_server.call(A, x)"
+      run = &effects("def run, do: Wrapper.call(#{&1})", "defmodule Wrapper do\n#{wrapper}\nend")
+
+      assert run.("hd(:ets.lookup(:a, 1))") == [:message, :state]
+      assert run.("{:run, fn -> IO.puts(1) end}") == [:io, :message]
+      assert run.("{:run, fn -> hd(:ets.lookup(:a, 1)).() end}") == [:dynamic, :message, :state]
+    end
+  end
+
+  describe "process names" do
+    test "may come from anywhere" do
+      code = "def run, do: GenServer.whereis(hd(:ets.lookup(:servers, 1)))"
+      assert effects(code) == [:process, :state]
+    end
+
+    test "are looked up by a registry of the project" do
+      others = """
+      defmodule Names do
+        def whereis_name(name), do: IO.inspect(name) && self()
+      end
+      """
+
+      assert :io in effects("def run, do: GenServer.whereis({:via, Names, 1})", others)
+      assert :io in effects("def run, do: GenServer.call({:via, Names, 1}, :a)", others)
+    end
+  end
+
   describe "exceptions" do
     test "are effects" do
       assert effects("def run, do: raise(\"a\")") == [:raise]
@@ -547,6 +576,41 @@ defmodule IneffectiveTest do
       assert effects("def run, do: (try do raise(\"a\") rescue ArgumentError -> 1 end)") == [
                :raise
              ]
+    end
+
+    test "of a known type are caught by it" do
+      rescued = &effects("def run(x), do: (try do #{&1} rescue #{&2} end)", "", {:run, 1})
+
+      assert rescued.("raise(\"a\")", "e in RuntimeError -> e.message") == []
+      assert rescued.("raise(KeyError, key: x)", "ArgumentError -> 1; KeyError -> 2") == []
+      assert rescued.("Enum.each(x, fn _ -> raise(\"a\") end)", "RuntimeError -> 1") == []
+
+      assert rescued.("if(x, do: raise(\"a\"), else: raise(ArgumentError))", "RuntimeError -> 1") ==
+               [:raise]
+
+      assert rescued.("raise(x)", "RuntimeError -> 1") == [:raise]
+      assert rescued.("raise(\"a\")", "RuntimeError -> raise(\"b\")") == [:raise]
+    end
+
+    test "raised instead of a caught one have their own type" do
+      code = """
+      def run(x) do
+        try do
+          raise KeyError, key: x
+        rescue
+          e -> :erlang.raise(:error, if(x, do: e, else: %RuntimeError{}), __STACKTRACE__)
+        end
+      rescue
+        KeyError -> :ok
+      end
+      """
+
+      assert effects(code, "", {:run, 1}) == [:raise]
+    end
+
+    test "of a partly unknown class could be any" do
+      code = "def run(x), do: :erlang.raise(if(x == 1, do: :error, else: x), 1, [])"
+      assert effects(code, "", {:run, 1}) == [:exit, :raise, :throw]
     end
 
     test "stay when raised again" do

@@ -21,7 +21,7 @@ defmodule Ineffective.Core do
       {:fun, id, captured_names}
       {:let, names, expr, body}
       {:seq, expr, body}
-      {:case, expr, [{patterns, always?, body}]}   always? is true if there is no guard
+      {:case, expr, [{patterns, guard, body}]}     the guard is an expression, see `Ineffective.Guard`
       {:element, index, expr}                      `elem/2` with a literal, zero-based index
       {:apply, site, fun, args}
       {:call, site, module, name, args}
@@ -29,8 +29,6 @@ defmodule Ineffective.Core do
       {:try, expr, names, body, handler_names, handler}
       {:catch, expr}
       :crash                                       a compiler generated failure
-
-  Guards cannot have effects, so only their presence is recorded.
 
   ## Patterns
 
@@ -332,9 +330,9 @@ defmodule Ineffective.Core do
   defp drop_used(node, _type), do: node
 
   defp clause(node, scope, acc) do
-    guard = :cerl.clause_guard(node)
+    {guard, acc} = expr(:cerl.clause_guard(node), scope, acc)
     {body, acc} = expr(:cerl.clause_body(node), scope, acc)
-    {{Enum.map(:cerl.clause_pats(node), &pattern/1), literal(guard) == {:ok, true}, body}, acc}
+    {{Enum.map(:cerl.clause_pats(node), &pattern/1), guard, body}, acc}
   end
 
   defp pattern(node) do

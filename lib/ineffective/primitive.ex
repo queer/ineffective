@@ -72,7 +72,9 @@ defmodule Ineffective.Primitive do
     end)
   end
 
-  def call(state, {:erlang, :error, _} = id, _args), do: failure(state, id, [:raise])
+  def call(state, {:erlang, :error, _} = id, [reason | _]),
+    do: failure(state, id, raised(Value.atom(:error), reason))
+
   def call(state, {:erlang, :exit, 1} = id, _args), do: failure(state, id, [:exit])
   def call(state, {:erlang, :throw, 1} = id, _args), do: failure(state, id, [:throw])
 
@@ -113,21 +115,44 @@ defmodule Ineffective.Primitive do
 
   Raising a caught exception again has the label `{:rethrow, name}`, see `Ineffective.Eval`.
   """
-  def raised(class, reason) do
-    classes = for {{:atom, atom}, _} <- class, do: atom
-    rethrown = for {{:caught, name, class}, _} <- reason, classes == [class], do: {:rethrow, name}
-    labels = for {:atom, atom} <- Map.keys(class), label = exception(atom), do: label
+  # Without a value, the arguments never return.
+  def raised(class, reason) when class == %{} or reason == %{}, do: []
 
-    cond do
-      rethrown != [] -> rethrown
-      labels != [] -> labels
-      true -> Effects.exceptions()
+  def raised(class, reason) do
+    classes = Map.keys(class)
+
+    case for {{:caught, name, atom}, _} <- reason, classes == [{:atom, atom}], do: name do
+      [] ->
+        classes |> Enum.flat_map(&exception(&1, reason)) |> Enum.uniq()
+
+      names ->
+        # A caught exception is also `:opaque`, but anything else was not caught here.
+        others =
+          Map.reject(reason, fn {key, _} -> key == :opaque or match?({:caught, _, _}, key) end)
+
+        Enum.map(names, &{:rethrow, &1}) ++ Enum.flat_map(classes, &exception(&1, others))
     end
   end
 
-  defp exception(:error), do: :raise
-  defp exception(class) when class in [:throw, :exit], do: class
-  defp exception(_other), do: nil
+  defp exception({:atom, :error}, reason),
+    do: reason |> Enum.flat_map(&exception_types/1) |> Enum.uniq()
+
+  defp exception({:atom, class}, reason) when class in [:throw, :exit],
+    do: if(reason == %{}, do: [], else: [class])
+
+  defp exception({:atom, _other}, _reason), do: []
+  defp exception(_unknown, _reason), do: Effects.exceptions()
+
+  defp exception_types({:map, {%{__struct__: struct}, _}}) when struct != %{} do
+    for key <- Map.keys(struct) do
+      case key do
+        {:atom, module} when module != nil -> {:raise, module}
+        _ -> :raise
+      end
+    end
+  end
+
+  defp exception_types(_alternative), do: [:raise]
 
   defp apply_list(state, fun, {:list, {:items, items}}),
     do: Call.run(state, :apply, [fun | items])

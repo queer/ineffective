@@ -16,6 +16,11 @@ defmodule Ineffective.Effects do
 
   The origin of an effect is the chain of calls leading to it, as a list of `{site, callee}`. The
   first one found is kept. Origins only explain effects, they never influence inference.
+
+  ## Types of exceptions
+
+  An exception of known type has the label `{:raise, module}` during inference, so that `rescue` can
+  select it. `:raise` stands for all others. See `forget_types/1`.
   """
 
   alias Ineffective.Value
@@ -25,7 +30,7 @@ defmodule Ineffective.Effects do
   @type key :: {op, head :: Value.t(), handled :: [label]}
   @type origin :: [{Ineffective.Core.site(), callee :: term}]
   @type t :: %{
-          labels: %{(label | {:rethrow, term}) => origin},
+          labels: %{(label | {:raise, module} | {:rethrow, term}) => origin},
           latent: %{key => {[Value.t()], origin}}
         }
 
@@ -68,11 +73,35 @@ defmodule Ineffective.Effects do
     latent =
       for {{op, head, handled}, payload} <- effects.latent, reduce: none() do
         acc ->
-          key = {op, head, Enum.sort(Enum.uniq(exceptions ++ handled))}
+          # Which types a function raises that is not known yet cannot be told apart.
+          classes = Enum.filter(exceptions, &is_atom/1)
+          key = {op, head, Enum.sort(Enum.uniq(classes ++ handled))}
           join(acc, %{labels: %{}, latent: %{key => payload}})
       end
 
-    %{latent | labels: Map.drop(effects.labels, exceptions)}
+    %{latent | labels: drop(effects.labels, exceptions)}
+  end
+
+  @doc "Removes labels. `:raise` includes exceptions of known type."
+  def drop(labels, dropped) do
+    labels = Map.drop(labels, dropped)
+
+    if :raise in dropped,
+      do: Map.reject(labels, &match?({{:raise, _}, _}, &1)),
+      else: labels
+  end
+
+  @doc "The labels of raised exceptions with a known type."
+  def raised_types(effects), do: for({{:raise, _} = type, _} <- effects.labels, do: type)
+
+  @doc "Replaces labels of known exceptions by `:raise`."
+  def forget_types(effects) do
+    {types, labels} = Map.split_with(effects.labels, &match?({{:raise, _}, _}, &1))
+
+    case Enum.min_by(types, fn {type, origin} -> {length(origin), type} end, fn -> nil end) do
+      nil -> effects
+      {_type, origin} -> %{effects | labels: Map.put_new(labels, :raise, origin)}
+    end
   end
 
   @doc """

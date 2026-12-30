@@ -164,6 +164,8 @@ defmodule Ineffective.Trusted do
         mac_finalN mac_init mac_update crypto_one_time crypto_one_time_aead crypto_init
         crypto_update crypto_final exor mod_pow verify compute_key bytes_to_integer supports
         hash_info cipher_info pbkdf2_hmac)a},
+    # Native code which encodes and decodes binaries.
+    {:asn1rt_nif, [], :all},
     {:os, [:time], ~w(perf_counter system_time timestamp)a},
     {:os, [], ~w(type)a},
     {:os, [:os], :all},
@@ -285,8 +287,10 @@ defmodule Ineffective.Trusted do
     {Process, [:time], ~w(sleep)a}
   ]
 
-  # Modules which call functions they are given.
-  @calls_arguments [:dets, :disk_log, :erpc, :global, :httpc, :json, :logger, :rpc, :ssl, Logger]
+  # Modules, or some of their functions, which call functions they are given.
+  @calls_arguments [:dets, :disk_log, :erpc, :httpc, :json, :logger, :rpc, :ssl, Logger] ++
+                     [{:global, :trans}, {:global, :register_name}, {:global, :re_register_name}] ++
+                     [{:global, :register_name_external}]
 
   # Modules which send functions they are given to other processes, which call them. A server may
   # not do so, but `Agent` and others are based on this. If it does, the sender decides what is run.
@@ -319,9 +323,10 @@ defmodule Ineffective.Trusted do
     {Enum, :aggregate} => [:random]
   }
 
-  # Modules calling functions of modules found in structs: calendars, implementations of `Access`, and
-  # exceptions passed to `raise/1`. If these are unknown, their functions are assumed to be pure, as
-  # dates, `data[key]` and `raise error` are used everywhere.
+  # Modules calling functions of modules found in data: calendars, implementations of `Access`,
+  # exceptions passed to `raise/1`, and registries in `{:via, module, name}`. If these are unknown,
+  # their functions are assumed to be pure, as dates, `data[key]`, `raise error` and
+  # `GenServer.call(server, request)` are used everywhere.
   @assumes_pure_callbacks [
                             Access,
                             Kernel.Utils,
@@ -329,6 +334,7 @@ defmodule Ineffective.Trusted do
                             Date,
                             Date.Range,
                             DateTime,
+                            GenServer,
                             NaiveDateTime,
                             Time
                           ] ++
@@ -491,13 +497,13 @@ defmodule Ineffective.Trusted do
   @doc "The declared effects of a function, if there are any."
   @spec get(Ineffective.Core.id()) :: entry | nil
   # exit/1 raises an exception and exit/2 sends a signal. See `Ineffective.Primitive` for exit/1.
-  def get({:erlang, :exit, arity}) when arity > 1, do: entry([:process], :erlang, nil)
+  def get({:erlang, :exit, arity}) when arity > 1, do: entry([:process], {:erlang, :exit}, nil)
 
   def get({module, name, arity} = id) do
     labels =
       @table[{module, {name, arity}}] || @table[{module, name}] || @module_table[module]
 
-    if labels, do: entry(labels, module, @runs[id])
+    if labels, do: entry(labels, {module, name}, @runs[id])
   end
 
   @doc "Whether unknown modules called by the given one are assumed to be pure."
@@ -506,10 +512,10 @@ defmodule Ineffective.Trusted do
   @doc "Whether the standard library calls this function to warn about deprecated usage."
   def deprecation_warning?(module, name), do: module == IO and name in [:warn, :warn_once]
 
-  defp entry(labels, module, runs) do
+  defp entry(labels, {module, _name} = function, runs) do
     calls_arguments =
       cond do
-        module in @calls_arguments -> :call
+        module in @calls_arguments or function in @calls_arguments -> :call
         module in @sends_arguments -> :spawn
         true -> nil
       end

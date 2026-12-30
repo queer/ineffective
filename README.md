@@ -71,7 +71,9 @@ effect is denied, unless a rule lists it. See `Ineffective.Policy`.
 - Modules in variables, arguments, attributes and structs, `apply/3`, and `apply(Known, name, args)`
   with an unknown name.
 - Protocols: the implementation for a known type, otherwise all that could be meant.
-- `try`, `catch`, `rescue`: a caught exception is no effect.
+- `try`, `catch`, `rescue`: a caught exception is no effect. `rescue KeyError` only catches what is
+  known to be a `KeyError`.
+- Patterns and guards, as far as the values they test are known.
 - Functions run by tasks, agents, and new processes, and callbacks of a `GenServer` being started.
 
 An effect that depends on an argument of a public function is part of its signature, but no
@@ -106,10 +108,12 @@ A result is wrong if one of these does not hold:
   correct. Typespecs of other code are not used.
 - Data that comes from messages, ETS and the like is a plain collection where it is enumerated, and
   does not contain functions or modules to call. Calling such a value directly is `:dynamic`.
-- `inspect/2`, exception messages and callbacks of exceptions are pure, and so are calendars and
-  `Access` implementations which are not known.
+- `inspect/2`, exception messages and callbacks of exceptions are pure, and so are calendars,
+  `Access` implementations and registries in `{:via, module, name}` which are not known.
 - `GenServer.call/2` and similar only have the effects of talking to a process, such as `:message`.
   What the server does in response is not attributed to the caller.
+- A handler does not pass `:erlang.raise/3` either what it caught or some unknown exception. The type
+  of the latter is missed, which matters if an outer `rescue` selects by type.
 
 Also:
 
