@@ -129,6 +129,12 @@ A small Phoenix and Ecto application with the assumptions above takes about 2 se
 change, and less than one if nothing has changed. Without assumptions, following `Repo.all/1` into
 Ecto's query planner takes minutes the first time.
 
+All public functions of Phoenix, LiveView, Plug, Ecto with its adapters, Oban, Req and the libraries
+they use have been analysed without assumptions: 27 applications with about 7,600 functions. Most
+take seconds, the ones calling Ecto's or Finch's internals up to four minutes. A third of the
+functions are `:dynamic`, mainly because of telemetry handlers, adapters chosen at run time, native
+code and macro helpers.
+
 ## Development
 
 `mix test` includes a comparison with reality: `test/ineffective/runtime_test.exs` runs the examples

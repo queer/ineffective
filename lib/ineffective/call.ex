@@ -344,9 +344,11 @@ defmodule Ineffective.Call do
   defp callbacks(behaviour, exports),
     do: Enum.filter(exports, &(&1 in behaviour.behaviour_info(:callbacks)))
 
-  # Which modules a value contains is known unless it comes from somewhere else.
+  # Which modules a value contains is known unless it comes from somewhere else. With several modules
+  # and an unknown name, there would be too many functions to consider.
   defp any_module(state, op, capabilities, args) do
-    if :dynamic in capabilities or :atom in capabilities do
+    if :dynamic in capabilities or :atom in capabilities or
+         (op == :apply_mfa and unknown_name?(hd(args))) do
       unknown(state, with({:remote, name} <- op, do: {:remote, name, length(args)}))
     else
       modules =
@@ -366,6 +368,8 @@ defmodule Ineffective.Call do
       {effects, Value.join(value, Value.kind(:data)), state}
     end
   end
+
+  defp unknown_name?(name), do: is_map_key(name, :opaque) or is_map_key(name, {:kind, :atom})
 
   defp callable?(state, {:remote, name}, module, arity) do
     not Beam.readable?(state.beam, module) or
