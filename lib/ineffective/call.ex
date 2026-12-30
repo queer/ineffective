@@ -253,19 +253,11 @@ defmodule Ineffective.Call do
       else: nothing(state)
   end
 
-  # What has another number of parameters cannot be called here, but by the functions that are.
-  defp resolve(state, :apply, {:opaque, capabilities}, args) do
-    callable =
-      MapSet.reject(capabilities, fn capability ->
-        match?({:fun, _}, capability) and
-          parameters(state, elem(capability, 1)) != length(args)
-      end)
-
-    reach(state, callable, capabilities, Value.capabilities({:values, args}))
-  end
+  defp resolve(state, :apply, {:opaque, capabilities}, args),
+    do: reach(state, capabilities, Value.capabilities({:values, args}))
 
   defp resolve(state, :reach, {:opaque, capabilities}, [available]),
-    do: reach(state, capabilities, capabilities, Value.capabilities(available))
+    do: reach(state, capabilities, Value.capabilities(available))
 
   defp resolve(state, :reach_known, {:opaque, capabilities}, []),
     do: reach_known(state, capabilities)
@@ -608,17 +600,16 @@ defmodule Ineffective.Call do
   ## Reachable functions
 
   # Calls any of the `callable` functions, any number of times, with whatever is `given`. What is merely
-  # given is only called if one of these functions calls something it is given. In the same way, what
-  # is `captured` by these functions is only called if one of them does.
-  defp reach(state, callable, captured, given) do
-    key = {:reach, callable, captured, given}
+  # given is only called if one of these functions calls something it is given.
+  defp reach(state, callable, given) do
+    key = {:reach, callable, given}
 
     case state.memo do
       %{^key => {effects, value}} ->
         {effects, value, state}
 
       %{} ->
-        {effects, value, state} = run_reach(state, callable, captured, given)
+        {effects, value, state} = run_reach(state, callable, given)
         {effects, value, put_in(state.memo[key], {effects, value})}
     end
   end
@@ -629,8 +620,7 @@ defmodule Ineffective.Call do
     {parameters, known} =
       capabilities |> MapSet.delete(:dynamic) |> Enum.split_with(&match?({:param, _}, &1))
 
-    known = MapSet.new(known)
-    {effects, value, state} = reach(state, known, known, MapSet.new())
+    {effects, value, state} = reach(state, MapSet.new(known), MapSet.new())
     origin = [{@here, {:latent, :reach}}]
 
     effects =
@@ -642,9 +632,9 @@ defmodule Ineffective.Call do
     {effects, value, state}
   end
 
-  defp run_reach(state, callable, captured, given) do
+  defp run_reach(state, callable, given) do
     closure = %{
-      captured: captured,
+      captured: callable,
       callable: callable,
       given: given,
       called: %{},
@@ -693,20 +683,24 @@ defmodule Ineffective.Call do
     {next, state} =
       Enum.reduce(called, {closure, state}, fn id, {closure, state} ->
         {summary, state} = summary(state, {:reach, id})
-        found = Value.capabilities(summary.value)
+
+        [returned, passed_on] =
+          for index <- 0..1, do: Value.capabilities(Value.project(summary.value, {:elem, index}))
 
         {%{
            closure
            | called: Map.put(closure.called, id, summary.effects),
-             given: MapSet.union(closure.given, found)
+             callable: MapSet.union(closure.callable, returned),
+             given: closure.given |> MapSet.union(returned) |> MapSet.union(passed_on)
          }, state}
       end)
 
     uses =
       for {id, effects} <- next.called, {{op, head, _}, _} <- effects.latent, uniq: true do
+        # All that is captured is called anyway, unless another function created this one.
         captured? = head == Value.param(@captured) and not created?(next, id)
         use = use_of_available(op)
-        if use == :anything and captured?, do: :captured, else: use
+        if use == :anything and captured?, do: :nothing, else: use
       end
 
     next =
@@ -750,29 +744,20 @@ defmodule Ineffective.Call do
     end
   end
 
-  # Functions in streams are called by enumerating these, but unknown data is not assumed to be a stream.
+  # What is known about the available functions: those in streams are called by enumerating these,
+  # but unknown data is not assumed to be a stream.
   defp called_available(beam, uses, closure) do
     available = available(closure)
 
-    for use <- Enum.uniq(uses), reduce: MapSet.new() do
-      called ->
-        case use do
-          :anything ->
-            available |> MapSet.union(collections(beam, available))
+    cond do
+      :anything in uses ->
+        MapSet.union(available, collections(beam, available))
 
-          :known ->
-            available |> MapSet.delete(:dynamic) |> MapSet.union(collections(beam, available))
+      :known in uses ->
+        available |> MapSet.delete(:dynamic) |> MapSet.union(collections(beam, available))
 
-          :captured ->
-            closure.captured
-
-          :nothing ->
-            MapSet.new()
-
-          :other ->
-            MapSet.new()
-        end
-        |> MapSet.union(called)
+      true ->
+        MapSet.new()
     end
   end
 
@@ -800,24 +785,29 @@ defmodule Ineffective.Call do
   Computes the summary of `{:reach, id}`: calling a function with nothing known about its arguments
   and captured variables. Parameter #{@given} stands for the former, #{@captured} for the latter.
 
-  The value is everything the function returns or passes on.
+  The value is a tuple of everything the function returns, and everything it passes on. A value which
+  is only known by its capabilities could be the result of one of these functions. This is why
+  calling it also calls what they return, and why their number of parameters does not matter.
   """
   @spec reach_summary(t, Ineffective.Core.id()) :: outcome
   def reach_summary(state, {_, _, arity} = id) do
-    parameters = parameters(state, id)
+    captures = with(%{captures: count} <- Beam.function(state.beam, id), do: count) || 0
 
     args =
-      List.duplicate(Value.opaque([{:param, @captured}]), arity - parameters) ++
-        List.duplicate(Value.opaque([{:param, @given}]), parameters)
+      List.duplicate(Value.opaque([{:param, @captured}]), captures) ++
+        List.duplicate(Value.opaque([{:param, @given}]), arity - captures)
 
     {effects, value, state} = invoke(state, id, args)
 
     passed_on = for {_key, {args, _origin}} <- effects.latent, arg <- args, do: arg
 
-    found =
-      {:values, [value | passed_on]}
-      |> Value.capabilities()
-      |> MapSet.difference(MapSet.new([{:param, @given}, {:param, @captured}]))
+    [returned, passed_on] =
+      for value <- [value, {:values, passed_on}] do
+        value
+        |> Value.capabilities()
+        |> MapSet.difference(MapSet.new([{:param, @given}, {:param, @captured}]))
+        |> Value.opaque()
+      end
 
     latent =
       for {{op, head, _} = key, {args, origin}} <- effects.latent, into: %{} do
@@ -826,13 +816,7 @@ defmodule Ineffective.Call do
           else: {{op, used(head), []}, {[], origin}}
       end
 
-    {%{effects | latent: latent}, Value.opaque(found), state}
-  end
-
-  # The first parameters of a function are what it captured.
-  defp parameters(state, {_, _, arity} = id) do
-    captures = with(%{captures: count} <- Beam.function(state.beam, id), do: count) || 0
-    arity - captures
+    {%{effects | latent: latent}, Value.tuple([returned, passed_on]), state}
   end
 
   # Results of what is captured or given may be anything.
