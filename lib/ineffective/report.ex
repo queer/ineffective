@@ -24,7 +24,7 @@ defmodule Ineffective.Report do
 
     latent =
       effects.latent
-      |> Enum.map(fn {{op, head, _}, _} -> latent(op, head) end)
+      |> Enum.map(fn {{op, head, handled}, _} -> latent(op, head) <> handled(handled) end)
       |> Enum.uniq()
       |> Enum.sort()
 
@@ -32,6 +32,13 @@ defmodule Ineffective.Report do
       if latent != [], do: ["\n  and those of:" | Enum.map(latent, &"\n    - #{&1}")], else: []
 
     IO.iodata_to_binary([function(id), "\n  effects: ", labels | details])
+  end
+
+  defp handled(handled) do
+    case handled -- Effects.exceptions() do
+      [] -> ""
+      handled -> ", except for " <> Enum.map_join(handled, ", ", &inspect/1)
+    end
   end
 
   defp latent(op, head) do
@@ -107,6 +114,7 @@ defmodule Ineffective.Report do
   defp callable?(_callee), do: false
 
   defp callee(:receive), do: "receives a message"
+  defp callee(:declared), do: "is declared to have the effect"
   defp callee(:reraise), do: "raises an exception again"
   defp callee({:latent, _op}), do: "calls something given as an argument"
   defp callee({:unknown, reason}), do: unknown(reason)

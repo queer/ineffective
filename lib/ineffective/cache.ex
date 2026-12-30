@@ -5,7 +5,7 @@ defmodule Ineffective.Cache do
   Most of the time is spent on Elixir, OTP and dependencies, which rarely change. The summary of a
   function is kept if nothing it depends on belongs to the checked modules. It is valid as long as
 
-    * the files of all other modules and the assumptions are the same,
+    * the files of all other modules, the assumptions and the declared effects are the same,
     * the same protocols are implemented by the checked modules, and
     * nothing that was looked up, but did not exist, is now part of the checked modules, and
     * where any module with some function could be meant, the checked ones with it are the same.
@@ -16,9 +16,9 @@ defmodule Ineffective.Cache do
   @version 2
 
   @doc "Returns the summaries stored in a file that are still valid."
-  @spec load(Path.t(), Beam.t(), [module], map) :: Solver.summaries()
-  def load(path, beam, modules, assumed) do
-    key = key(beam, modules, assumed)
+  @spec load(Path.t(), Beam.t(), [module], term) :: Solver.summaries()
+  def load(path, beam, modules, configuration) do
+    key = key(beam, modules, configuration)
 
     with {:ok, binary} <- File.read(path),
          {:ok, {^key, missing, exporters, summaries}} <- decode(binary),
@@ -36,8 +36,9 @@ defmodule Ineffective.Cache do
 
   `known` are those returned by `load/4`. Nothing is written if there are no others.
   """
-  @spec store(Path.t(), Beam.t(), [module], map, Solver.summaries(), Solver.result()) :: :ok
-  def store(path, beam, modules, assumed, known, %{summaries: all, dependents: dependents}) do
+  @spec store(Path.t(), Beam.t(), [module], term, Solver.summaries(), Solver.result()) :: :ok
+  def store(path, beam, modules, configuration, known, result) do
+    %{summaries: all, dependents: dependents} = result
     checked = MapSet.new(modules)
     outside = for key <- Map.keys(all), module(key) in checked, do: key
     summaries = Map.drop(all, MapSet.to_list(dependents(outside, dependents)))
@@ -51,7 +52,7 @@ defmodule Ineffective.Cache do
         end)
 
       exporters = Beam.exporters_asked(beam, modules)
-      content = {key(beam, modules, assumed), missing, exporters, summaries}
+      content = {key(beam, modules, configuration), missing, exporters, summaries}
       File.mkdir_p!(Path.dirname(path))
       File.write!(path, :erlang.term_to_binary(content, compressed: 1))
     end
@@ -71,7 +72,7 @@ defmodule Ineffective.Cache do
     ArgumentError -> :error
   end
 
-  defp key(beam, modules, assumed) do
+  defp key(beam, modules, configuration) do
     modules = MapSet.new(modules)
     files = for {module, file} <- beam.index, module not in modules, do: {module, stat(file)}
 
@@ -79,7 +80,9 @@ defmodule Ineffective.Cache do
       for module <- modules, Beam.implemented_protocol(beam, module) != nil, do: module
 
     :erlang.md5(
-      :erlang.term_to_binary({@version, Enum.sort(files), assumed, Enum.sort(implementations)})
+      :erlang.term_to_binary(
+        {@version, Enum.sort(files), configuration, Enum.sort(implementations)}
+      )
     )
   end
 

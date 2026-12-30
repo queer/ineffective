@@ -7,7 +7,7 @@ defmodule Ineffective.Solver do
   of something it uses has grown. This ends as summaries only grow and the domain is finite.
   """
 
-  alias Ineffective.{Beam, Call, Effects, Eval, Spec, Trusted, Value}
+  alias Ineffective.{Beam, Call, Declaration, Effects, Eval, Spec, Trusted, Value}
 
   # Summaries growing this many times lose their structure to speed up convergence.
   @max_updates 4
@@ -26,13 +26,15 @@ defmodule Ineffective.Solver do
   Computes summaries for all `roots` and their dependencies.
 
   `assumed` maps functions or modules to labels which are used instead of inferring them.
+  `declared` maps functions to effects they have or handle in addition to that.
   `known` are summaries which were computed before, including everything they depend on.
   """
-  @spec run(Beam.t(), [Ineffective.Core.id()], map, summaries) :: result
-  def run(beam, roots, assumed \\ %{}, known \\ %{}) do
+  @spec run(Beam.t(), [Ineffective.Core.id()], map, Declaration.t(), summaries) :: result
+  def run(beam, roots, assumed \\ %{}, declared \\ %{}, known \\ %{}) do
     solver = %{
       beam: beam,
       assumed: assumed,
+      declared: declared,
       summaries: known,
       updates: %{},
       # Which summaries use a given one.
@@ -103,7 +105,7 @@ defmodule Ineffective.Solver do
   end
 
   defp evaluate(solver, key) do
-    state = %Call{beam: solver.beam, summaries: solver.summaries, assumed: solver.assumed}
+    state = struct!(Call, Map.take(solver, [:beam, :summaries, :assumed, :declared]))
     {effects, value, %{depends: depends}} = summarize(state, key)
 
     solver =
@@ -172,11 +174,13 @@ defmodule Ineffective.Solver do
   defp summarize(state, {:reach, id}), do: Call.reach_summary(state, id)
 
   defp summarize(state, {module, _, _} = id) do
-    {effects, value, state} =
-      Eval.summary(%{state | module: module}, Beam.function(state.beam, id))
+    function = Beam.function(state.beam, id)
+    {effects, value, state} = Eval.summary(%{state | module: module}, function)
 
     {effects, state} = Call.limit_latent(state, effects)
     effects = %{effects | labels: observable(state.beam, id, effects.labels)}
+    declaration = Declaration.get(state.declared, state.beam, id)
+    effects = Declaration.apply_to(effects, declaration, [{function.site, :declared}])
     {effects, refine(state.beam, id, value), state}
   end
 

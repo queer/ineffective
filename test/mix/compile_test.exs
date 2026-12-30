@@ -75,6 +75,69 @@ defmodule Mix.Tasks.Compile.IneffectiveTest do
     assert output =~ "Fixture.Core.log/1 calls IO.puts/1 (lib/core.ex:7)"
   end
 
+  test "denies effects declared by the project", %{tmp_dir: dir} do
+    configuration = """
+    effects: [billing: ["Fixture.Legacy.pay/1"]],
+            rules: [{"*", deny: [:billing]}, {"Fixture.Billing", allow: [:billing]}]
+    """
+
+    mixfile = String.replace(@mixfile, ~s(rules: [{"Fixture.Core.*", deny: :all}]), configuration)
+    write(dir, "mix.exs", String.replace(mixfile, "PATH", inspect(File.cwd!())))
+
+    write(dir, "lib/billing.ex", """
+    defmodule Fixture.Billing do
+      use Ineffective
+
+      @effect :billing
+      def charge(x), do: x
+    end
+
+    defmodule Fixture.Legacy do
+      def pay(x), do: x
+    end
+    """)
+
+    assert {output, 1} = mix(dir, ["compile"])
+    assert output =~ "Fixture.Legacy.pay/1 has the effect :billing"
+    refute output =~ "Fixture.Billing.charge/1 has"
+    refute output =~ "warning"
+
+    allowed =
+      String.replace(
+        mixfile,
+        ~s({"Fixture.Billing"),
+        ~s({"Fixture.Legacy", allow: [:billing]}, {"Fixture.Billing")
+      )
+
+    write(dir, "mix.exs", String.replace(allowed, "PATH", inspect(File.cwd!())))
+    assert {_, 0} = mix(dir, ["compile"])
+
+    write(dir, "lib/core.ex", """
+    defmodule Fixture.Core do
+      def double(x), do: Enum.map([x], &Fixture.Billing.charge/1)
+    end
+    """)
+
+    assert {output, 1} = mix(dir, ["compile"])
+    assert output =~ ~s(Fixture.Core.double/1 has the effect :billing, which is denied)
+    assert output =~ "Fixture.Billing.charge/1 is declared to have the effect (lib/billing.ex:5)"
+
+    assert {output, 0} = mix(dir, ["ineffective", "Fixture.Core.double/1"])
+    assert output =~ "effects: :billing"
+
+    # A typo.
+    write(dir, "lib/other.ex", """
+    defmodule Fixture.Other do
+      use Ineffective
+      @effect :biling
+      def charge(x), do: x
+    end
+    """)
+
+    assert {output, 1} = mix(dir, ["compile"])
+    assert output =~ ~s(unknown effect :biling for "Fixture.Other.charge/1")
+  end
+
   test "reports an invalid configuration", %{tmp_dir: dir} do
     invalid = String.replace(@mixfile, "deny: :all", "deny: [:oi]")
     write(dir, "mix.exs", String.replace(invalid, "PATH", inspect(File.cwd!())))

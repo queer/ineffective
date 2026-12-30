@@ -4,10 +4,11 @@ defmodule Ineffective do
 
   Every function has an *effect signature*: a set of effects such as `:io` or `:net` (see
   `Ineffective.Trusted` for all of them), and the effects it takes over from its arguments.
-  Signatures are inferred from compiled modules. No annotations are needed, and none exist.
+  Signatures are inferred from compiled modules. No annotations are needed.
 
   What a project declares is a policy, which allows or denies effects in parts of its code. See
   `Ineffective.Policy` for its format and `Mix.Tasks.Compile.Ineffective` for how to enable it.
+  Projects can also have effects of their own, see `Ineffective.Declaration`.
 
   ## How it works
 
@@ -20,7 +21,7 @@ defmodule Ineffective do
     5. `Ineffective.Policy` decides whether the effects are allowed.
   """
 
-  alias Ineffective.{Beam, Cache, Effects, Policy, Solver}
+  alias Ineffective.{Beam, Cache, Declaration, Effects, Policy, Solver}
 
   @type violation :: %{
           function: mfa,
@@ -44,6 +45,13 @@ defmodule Ineffective do
     module_info: 1
   ]
 
+  @doc "Allows to declare effects in a module. See `Ineffective.Declaration`."
+  defmacro __using__(options) do
+    quote do
+      use Ineffective.Declaration, unquote(options)
+    end
+  end
+
   @doc """
   Infers the effects of functions.
 
@@ -55,12 +63,15 @@ defmodule Ineffective do
     * `:assume` - a list of `{pattern, effects}` for functions or modules whose effects should not
       be inferred, with patterns as described in `Ineffective.Policy`. This is useful for native
       code. The functions are assumed not to call any function they are given.
+    * `:effects` - a keyword list with the effects of a project and patterns for functions which
+      have them, in addition to their other ones. See `Ineffective.Declaration`.
+    * `:handles` - the same for functions which handle an effect, so that callers do not have it
   """
   @spec infer([mfa], keyword) :: %{mfa => Effects.t()}
   def infer(functions, options \\ []) do
-    with_beam(options, fn beam, assumed ->
+    with_beam(options, fn beam, assumed, declared ->
       functions = Enum.filter(functions, &Beam.function?(beam, &1))
-      %{summaries: summaries} = Solver.run(beam, functions, assumed)
+      %{summaries: summaries} = Solver.run(beam, functions, assumed, declared)
       Map.new(functions, &{&1, Effects.forget_types(summaries[&1].effects)})
     end)
   end
@@ -74,17 +85,20 @@ defmodule Ineffective do
   """
   @spec check([module], [{String.t(), keyword}], keyword) :: [violation]
   def check(modules, rules, options \\ []) do
-    rules = Policy.parse!(rules)
+    known = Declaration.known(options[:effects] || [])
+    rules = Policy.parse!(rules, known)
     {cache, options} = Keyword.pop(options, :cache)
 
-    with_beam(options, fn beam, assumed ->
+    with_beam(options, fn beam, assumed, declared ->
+      Enum.each(modules, &Declaration.validate!(beam, &1, known))
+
       functions =
         for module <- modules,
             id <- public_functions(beam, module),
             Policy.restricted?(rules, id),
             do: id
 
-      summaries = summaries(beam, functions, modules, assumed, cache)
+      summaries = summaries(beam, functions, modules, {assumed, declared}, cache)
 
       violations =
         for id <- functions,
@@ -101,13 +115,13 @@ defmodule Ineffective do
     end)
   end
 
-  defp summaries(beam, functions, _modules, assumed, nil),
-    do: Solver.run(beam, functions, assumed).summaries
+  defp summaries(beam, functions, _modules, {assumed, declared}, nil),
+    do: Solver.run(beam, functions, assumed, declared).summaries
 
-  defp summaries(beam, functions, modules, assumed, cache) do
-    known = Cache.load(cache, beam, modules, assumed)
-    result = Solver.run(beam, functions, assumed, known)
-    Cache.store(cache, beam, modules, assumed, known, result)
+  defp summaries(beam, functions, modules, {assumed, declared} = configuration, cache) do
+    known = Cache.load(cache, beam, modules, configuration)
+    result = Solver.run(beam, functions, assumed, declared, known)
+    Cache.store(cache, beam, modules, configuration, known, result)
     result.summaries
   end
 
@@ -115,14 +129,17 @@ defmodule Ineffective do
   @spec public_functions(Beam.t(), module) :: [mfa]
   def public_functions(beam, module) do
     for {name, arity} <- Beam.exports(beam, module),
-        {name, arity} not in @generated,
-        # Macros run at compile time.
-        not String.starts_with?(Atom.to_string(name), "MACRO-"),
+        not generated?(name, arity),
         id = {module, name, arity},
         # The implementations of a protocol are checked instead.
         not Beam.protocol_function?(beam, id),
         do: id
   end
+
+  @doc false
+  # Macros run at compile time.
+  def generated?(name, arity),
+    do: {name, arity} in @generated or String.starts_with?(Atom.to_string(name), "MACRO-")
 
   # The last call which leads to the effect and is made where the effect is denied.
   defp blame(id, effect, origin, rules) do
@@ -144,19 +161,20 @@ defmodule Ineffective do
   defp denied?(_rules, _unknown, _effect), do: false
 
   defp with_beam(options, fun) do
-    options = Keyword.validate!(options, modules: [], assume: [])
-    assumed = Map.new(options[:assume], &parse_assumption!/1)
+    options = Keyword.validate!(options, modules: [], assume: [], effects: [], handles: [])
+    known = Declaration.known(options[:effects])
+    assumed = Map.new(options[:assume], &parse_assumption!(&1, known))
     beam = Beam.new(options[:modules])
 
     try do
-      fun.(beam, assumed)
+      fun.(beam, assumed, Declaration.parse!(beam, options[:effects], options[:handles]))
     after
       Beam.delete(beam)
     end
   end
 
-  defp parse_assumption!({source, effects}) do
-    case {Policy.parse_pattern!(source), Policy.effects!(source, effects)} do
+  defp parse_assumption!({source, effects}, known) do
+    case {Policy.parse_pattern!(source), Policy.effects!(source, effects, known)} do
       {{kind, target}, effects} when kind in [:function, :module] and is_list(effects) ->
         {target, effects}
 

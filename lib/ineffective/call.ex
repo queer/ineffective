@@ -29,7 +29,7 @@ defmodule Ineffective.Call do
   evaluated; see `Ineffective.Solver`.
   """
 
-  alias Ineffective.{Beam, Effects, Primitive, Spec, Trusted, Value}
+  alias Ineffective.{Beam, Declaration, Effects, Primitive, Spec, Trusted, Value}
 
   defstruct [
     :beam,
@@ -37,6 +37,7 @@ defmodule Ineffective.Call do
     # The module of the evaluated function.
     :module,
     assumed: %{},
+    declared: %{},
     depends: MapSet.new(),
     # Outcomes of resolved calls, calls being resolved, and preliminary ones to start from.
     memo: %{},
@@ -502,7 +503,7 @@ defmodule Ineffective.Call do
         invoke(state, id, args)
 
       not Beam.readable?(state.beam, module) ->
-        unknown(state, {:module, module})
+        state |> unknown({:module, module}) |> declare(id)
 
       not Beam.exported?(state.beam, id) ->
         if Beam.exported?(state.beam, {module, :"$handle_undefined_function", 2}),
@@ -510,7 +511,7 @@ defmodule Ineffective.Call do
           else: nothing(state)
 
       Trusted.get(id) == nil and Beam.protocol_function?(state.beam, id) ->
-        run(state, {:dispatch, module, name}, args)
+        state |> run({:dispatch, module, name}, args) |> declare(id)
 
       true ->
         invoke(state, id, args)
@@ -849,13 +850,13 @@ defmodule Ineffective.Call do
 
     cond do
       assumed != nil ->
-        {labels(assumed, id), Value.widen({:values, args}), state}
+        declare({labels(assumed, id), Value.widen({:values, args}), state}, id)
 
       Primitive.primitive?(id) ->
-        Primitive.call(state, id, args)
+        state |> Primitive.call(id, args) |> declare(id)
 
       entry = Trusted.get(id) ->
-        trusted(state, id, entry, args)
+        state |> trusted(id, entry, args) |> declare(id)
 
       # Looks for modules at run time, until the protocol is consolidated.
       name == :impl_for and Beam.protocol?(state.beam, module) ->
@@ -871,7 +872,13 @@ defmodule Ineffective.Call do
     end
   end
 
-  @doc "The effects of a function with declared labels."
+  # Adds declared effects to a function without a summary, which would have them already.
+  defp declare({effects, value, state}, id) do
+    declaration = Declaration.get(state.declared, state.beam, id)
+    {Declaration.apply_to(effects, declaration, [{@here, id}]), value, state}
+  end
+
+  @doc "The effects of a function with the given labels."
   def labels(labels, id) do
     %{Effects.none() | labels: Map.new(labels, &{&1, [{@here, id}]})}
   end

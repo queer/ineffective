@@ -9,8 +9,8 @@ defmodule Ineffective.Effects do
       polymorphic. `Enum.map/2` has the latent effect of calling its second argument.
 
   A latent effect has the key `{op, head, handled}`, where `op` is a kind of call (see
-  `Ineffective.Call`), `head` is the symbolic value it depends on and `handled` are the exceptions
-  caught around it. Its payload are the remaining arguments.
+  `Ineffective.Call`), `head` is the symbolic value it depends on and `handled` are the effects
+  handled around it, mostly exceptions which are caught. Its payload are the remaining arguments.
 
   ## Origins
 
@@ -66,20 +66,20 @@ defmodule Ineffective.Effects do
       end)
   end
 
-  @doc "Removes exceptions which are caught."
+  @doc "Removes effects which are handled, such as exceptions which are caught."
   def handle(effects, []), do: effects
 
-  def handle(effects, exceptions) do
+  def handle(effects, labels) do
     latent =
       for {{op, head, handled}, payload} <- effects.latent, reduce: none() do
         acc ->
           # Which types a function raises that is not known yet cannot be told apart.
-          classes = Enum.filter(exceptions, &is_atom/1)
+          classes = Enum.filter(labels, &is_atom/1)
           key = {op, head, Enum.sort(Enum.uniq(classes ++ handled))}
           join(acc, %{labels: %{}, latent: %{key => payload}})
       end
 
-    %{latent | labels: drop(effects.labels, exceptions)}
+    %{latent | labels: drop(effects.labels, labels)}
   end
 
   @doc "Removes labels. `:raise` includes exceptions of known type."
@@ -107,7 +107,7 @@ defmodule Ineffective.Effects do
   @doc """
   Merges latent effects of the same kind that depend on the same parameter.
 
-  This forgets on which part of the parameter they depend, and exceptions caught around only some
+  This forgets on which part of the parameter they depend, and what is handled around only some
   of them.
   """
   def merge_latent(effects) do
@@ -121,11 +121,11 @@ defmodule Ineffective.Effects do
       |> Enum.group_by(fn {{op, head, _}, _} -> {op, Value.merge_symbols(head)} end)
       |> Enum.map(fn {{op, head}, group} ->
         handled =
-          Enum.filter(@exceptions, fn exception ->
-            Enum.all?(group, fn {{_, _, handled}, _} -> exception in handled end)
-          end)
+          group
+          |> Enum.map(fn {{_, _, handled}, _} -> handled end)
+          |> Enum.reduce(fn left, right -> Enum.filter(left, &(&1 in right)) end)
 
-        key = {op, head, Enum.sort(handled)}
+        key = {op, head, handled}
 
         group
         |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)

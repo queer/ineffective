@@ -25,6 +25,9 @@ defmodule Ineffective.Policy do
   not matter. `:all` mentions every effect, and is overridden by an effect listed in the same rule.
   Effects not mentioned by any rule are allowed.
 
+  Besides those listed in `Ineffective.Trusted`, a project can have effects of its own. See
+  `Ineffective.Declaration`.
+
   The effect `:dynamic` stands for effects which could not be determined. As it may be any other
   one, it is denied wherever an effect is denied, unless a rule lists it. `:all` does not.
   """
@@ -39,18 +42,21 @@ defmodule Ineffective.Policy do
           deny: :all | [atom]
         }
 
-  @doc "Validates rules. Raises `ArgumentError` if one is invalid."
-  @spec parse!([{String.t(), keyword}]) :: [rule]
-  def parse!(rules) when is_list(rules) do
+  @doc "Validates rules. Raises `ArgumentError` if one is invalid or has an effect not in `known`."
+  @spec parse!([{String.t(), keyword}], [atom]) :: [rule]
+  def parse!(rules, known \\ Trusted.labels())
+
+  def parse!(rules, known) when is_list(rules) do
     rules
-    |> Enum.map(&parse_rule!/1)
+    |> Enum.map(&parse_rule!(&1, known))
     |> Enum.sort_by(&specificity(&1.pattern), :desc)
     |> check_duplicates!()
   end
 
-  def parse!(other), do: raise(ArgumentError, "expected a list of rules, got: #{inspect(other)}")
+  def parse!(other, _known),
+    do: raise(ArgumentError, "expected a list of rules, got: #{inspect(other)}")
 
-  defp parse_rule!({source, options}) when is_binary(source) and is_list(options) do
+  defp parse_rule!({source, options}, known) when is_binary(source) and is_list(options) do
     options =
       try do
         Keyword.validate!(options, allow: [], deny: [])
@@ -64,8 +70,8 @@ defmodule Ineffective.Policy do
     rule = %{
       source: source,
       pattern: parse_pattern!(source),
-      allow: effects!(source, options[:allow]),
-      deny: effects!(source, options[:deny])
+      allow: effects!(source, options[:allow], known),
+      deny: effects!(source, options[:deny], known)
     }
 
     if contradictory?(rule.allow, rule.deny),
@@ -74,7 +80,7 @@ defmodule Ineffective.Policy do
     rule
   end
 
-  defp parse_rule!(other) do
+  defp parse_rule!(other, _known) do
     raise ArgumentError,
           "expected a rule like {\"MyApp.Core.*\", deny: :all}, got: #{inspect(other)}"
   end
@@ -96,21 +102,22 @@ defmodule Ineffective.Policy do
   end
 
   @doc "Validates a list of effects, or `:all`."
-  def effects!(_source, :all), do: :all
+  def effects!(_source, :all, _known), do: :all
 
-  def effects!(source, effects) when is_list(effects) do
-    case effects -- Trusted.labels() do
+  def effects!(source, effects, known) when is_list(effects) do
+    case effects -- known do
       [] ->
         effects
 
       [unknown | _] ->
         raise ArgumentError,
               "unknown effect #{inspect(unknown)} for #{inspect(source)}, expected one of: " <>
-                Enum.map_join(Trusted.labels(), ", ", &inspect/1)
+                Enum.map_join(known, ", ", &inspect/1) <>
+                ". Other effects need to be listed in the option :effects"
     end
   end
 
-  def effects!(source, other) do
+  def effects!(source, other, _known) do
     raise ArgumentError,
           "expected a list of effects or :all for #{inspect(source)}, got: #{inspect(other)}"
   end
@@ -179,8 +186,15 @@ defmodule Ineffective.Policy do
       else: decision || :ok
   end
 
+  # Besides the effects mentioned by a rule, there may always be others, for which `:other` stands.
   defp check_all(matching) do
-    Enum.find_value(Trusted.labels() -- [:dynamic], :ok, fn effect ->
+    mentioned =
+      for rule <- matching, effects when is_list(effects) <- [rule.allow, rule.deny], do: effects
+
+    [:other | Enum.concat(mentioned)]
+    |> Enum.uniq()
+    |> List.delete(:dynamic)
+    |> Enum.find_value(:ok, fn effect ->
       with :ok <- Enum.find_value(matching, :ok, &decide(&1, effect)), do: nil
     end)
   end

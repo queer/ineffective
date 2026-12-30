@@ -64,6 +64,56 @@ Rules match a module, a namespace (`"Shop.*"`), a function (`"Shop.Clock.now/0"`
 (`"*"`). The most specific rule that mentions an effect decides. `:dynamic` is denied wherever any
 effect is denied, unless a rule lists it. See `Ineffective.Policy`.
 
+## Effects of your own
+
+Some effects are a matter of meaning, like charging a customer. Declare where they happen, and
+callers have them as well, however far away they are:
+
+```elixir
+defmodule Shop.Billing do
+  use Ineffective
+
+  @effect :billing
+  def charge(card, amount), do: ...
+end
+```
+
+```elixir
+ineffective: [
+  # All effects of the project, with functions, modules or namespaces that have them but cannot be
+  # changed.
+  effects: [billing: ["Stripe.*"], in_transaction: []],
+  rules: [
+    {"Shop.*", deny: [:billing, :in_transaction]},
+    {"Shop.Billing", allow: [:billing]},
+    {"Shop.Accounts", allow: [:in_transaction]}
+  ]
+]
+```
+
+```
+error: Shop.Cart.checkout/1 has the effect :billing, which is denied by the rule for "Shop.*"
+
+  Shop.Cart.checkout/1 calls Shop.Billing.charge/2 (lib/cart.ex:8)
+  Shop.Billing.charge/2 is declared to have the effect (lib/billing.ex:5)
+```
+
+A function can also handle an effect, so that its callers do not have it. With `:in_transaction`
+denied everywhere but in the module of `lock/1`, other modules can only use it in a function given to
+`transaction/1`:
+
+```elixir
+@effect :in_transaction
+def lock(account), do: ...
+
+@handles :in_transaction
+def transaction(fun), do: Shop.Repo.transaction(fun)
+```
+
+`use Ineffective` is only needed in modules which declare something. It leaves nothing to run, but
+the library has to be there in every environment the project is compiled in. See
+`Ineffective.Declaration` for details.
+
 ## What is followed
 
 - Calls through any number of functions, modules, dependencies, Elixir and OTP.
@@ -111,6 +161,8 @@ A result is wrong if one of these does not hold:
   correct. Typespecs of other code are not used.
 - Data that comes from messages, ETS and the like is a plain collection where it is enumerated, and
   does not contain functions or modules to call. Calling such a value directly is `:dynamic`.
+- Declarations are right: a function has the effects declared for it, and takes care of those it
+  `@handles`.
 - `inspect/2`, exception messages and callbacks of exceptions are pure, and so are calendars,
   `Access` implementations and registries in `{:via, module, name}` which are not known.
 - `GenServer.call/2` and similar only have the effects of talking to a process, such as `:message`.

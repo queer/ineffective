@@ -25,6 +25,9 @@ defmodule Mix.Tasks.Compile.Ineffective do
     * `:rules` - see `Ineffective.Policy`
     * `:assume` - effects of functions which cannot be inferred, such as native code:
       `[{"MyApp.Native.hash/1", []}]`. See `Ineffective.infer/2`.
+    * `:effects` - effects of the project's own, and functions which have them:
+      `[billing: ["Stripe.*"], personal_data: []]`. See `Ineffective.Declaration`.
+    * `:handles` - functions which handle an effect: `[billing: ["MyApp.Billing.try/1"]]`
   """
 
   use Mix.Task.Compiler
@@ -39,7 +42,14 @@ defmodule Mix.Tasks.Compile.Ineffective do
 
   @impl true
   def run(_args) do
-    config = Keyword.validate!(Mix.Project.config()[:ineffective] || [], rules: [], assume: [])
+    config =
+      Keyword.validate!(Mix.Project.config()[:ineffective] || [],
+        rules: [],
+        assume: [],
+        effects: [],
+        handles: []
+      )
+
     fingerprint = fingerprint(config)
 
     diagnostics =
@@ -70,8 +80,10 @@ defmodule Mix.Tasks.Compile.Ineffective do
   end
 
   defp check(config) do
+    {rules, options} = Keyword.pop!(config, :rules)
+
     project_modules()
-    |> Ineffective.check(config[:rules], assume: config[:assume], cache: manifest_path(@cache))
+    |> Ineffective.check(rules, [cache: manifest_path(@cache)] ++ options)
     |> Enum.map(&diagnostic/1)
   end
 

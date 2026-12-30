@@ -158,6 +158,34 @@ defmodule Ineffective.Beam do
         do: {name, Map.take(exporters, modules)}
   end
 
+  @doc "The exported functions of a module, even if it has no debug info."
+  @spec defined(t, module) :: [{atom, arity}]
+  def defined(beam, module) do
+    with %{^module => file} <- beam.index,
+         {:ok, {_, exports: exports}} <- :beam_lib.chunks(file, [:exports]) do
+      exports
+    else
+      _ -> []
+    end
+  end
+
+  @doc "The module with the given name and all modules below it."
+  @spec below(t, String.t()) :: [module]
+  def below(beam, prefix) do
+    for module <- Map.keys(beam.index),
+        name = Atom.to_string(module),
+        name == prefix or String.starts_with?(name, prefix <> "."),
+        do: module
+  end
+
+  @doc "The effects a function has and handles according to its code."
+  @spec declared(t, Core.id()) :: {[atom], [atom]}
+  def declared(beam, {module, _, _} = id), do: lookup(beam, module, {:declared, id}, {[], []})
+
+  @doc "All attributes of a module which declare effects."
+  @spec declarations(t, module) :: [term]
+  def declarations(beam, module), do: lookup(beam, module, {:declarations, module}, [])
+
   @doc "The attributes of a module in the abstract format, such as types and specs."
   def forms(beam, module), do: lookup(beam, module, {:forms, module}, [])
 
@@ -224,7 +252,7 @@ defmodule Ineffective.Beam do
   defp read(beam, module, file) do
     with {:ok, {_, chunks}} <- :beam_lib.chunks(file, [:debug_info, :exports, :attributes]),
          {:debug_info_v1, backend, data} when data != :none <- chunks[:debug_info],
-         {:ok, core} <- backend.debug_info(:core_v1, module, data, []),
+         {:ok, core} <- backend.debug_info(:core_v1, module, without_inlining(data), []),
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
       attributes = for form when elem(form, 0) == :attribute <- forms, do: form
 
@@ -236,9 +264,24 @@ defmodule Ineffective.Beam do
       :ets.insert(beam.table, functions)
       :ets.insert(beam.table, exports)
 
+      declarations = chunks[:attributes] |> Keyword.get_values(:ineffective) |> Enum.concat()
+
+      declared =
+        for {{name, arity}, effects, handled} when is_list(effects) and is_list(handled) <-
+              declarations,
+            reduce: %{} do
+          declared ->
+            Map.update(declared, {module, name, arity}, {effects, handled}, fn {before, others} ->
+              {before ++ effects, others ++ handled}
+            end)
+        end
+
+      :ets.insert(beam.table, for({id, effects} <- declared, do: {{:declared, id}, effects}))
+
       :ets.insert(beam.table, [
         {{:exports, module}, chunks[:exports]},
-        {{:forms, module}, attributes}
+        {{:forms, module}, attributes},
+        {{:declarations, module}, declarations}
       ])
 
       with [_ | _] = protocol <- chunks[:attributes][:__protocol__],
@@ -249,4 +292,27 @@ defmodule Ineffective.Beam do
       _ -> false
     end
   end
+
+  # Otherwise, some calls would already be replaced by the body of the called function, and with
+  # them the effects declared for it.
+  defp without_inlining({:elixir_v1, %{compile_opts: options} = definition, specs}),
+    do: {:elixir_v1, %{definition | compile_opts: not_inlining(options)}, specs}
+
+  defp without_inlining({forms, options}) when is_list(forms) do
+    forms =
+      Enum.map(forms, fn
+        {:attribute, line, :compile, options} ->
+          {:attribute, line, :compile, options |> List.wrap() |> not_inlining()}
+
+        form ->
+          form
+      end)
+
+    {forms, not_inlining(options)}
+  end
+
+  defp without_inlining(data), do: data
+
+  defp not_inlining(options),
+    do: Enum.reject(options, &(&1 == :inline or match?({:inline, _}, &1)))
 end

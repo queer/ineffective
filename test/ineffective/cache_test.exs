@@ -80,6 +80,22 @@ defmodule Ineffective.CacheTest do
     assert check(@code, path, [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]
   end
 
+  test "changed declarations are noticed", %{path: path} do
+    modules = compile(@code)
+    options = [modules: modules, cache: path]
+    rules = [{"App", deny: [:custom]}]
+
+    check = fn functions ->
+      options = options ++ [effects: [custom: functions]]
+      for violation <- Ineffective.check([App], rules, options), do: violation.function
+    end
+
+    assert check.([]) == []
+    assert check.(["String.upcase/1"]) == [{App, :run, 1}]
+    assert check.(["String.upcase/2"]) == [{App, :run, 1}]
+    assert check.([]) == []
+  end
+
   test "a damaged file is ignored", %{path: path} do
     File.write!(path, "damaged")
     assert check(@code, path) == []

@@ -30,7 +30,7 @@ defmodule Mix.Tasks.Ineffective do
     config = Mix.Project.config()[:ineffective] || []
     patterns = if patterns == [], do: [:any], else: Enum.map(patterns, &Policy.parse_pattern!/1)
     functions = Enum.flat_map(patterns, &functions/1)
-    effects = Ineffective.infer(functions, Keyword.take(config, [:assume]))
+    effects = Ineffective.infer(functions, Keyword.take(config, [:assume, :effects, :handles]))
     if effects == %{}, do: Mix.raise("No such functions")
 
     for {function, effects} <- Enum.sort(effects) do
