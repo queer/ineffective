@@ -3,9 +3,10 @@ defmodule Ineffective.Native do
   The effects of the native code of Erlang.
 
   Everything written in Elixir or Erlang is inferred, no matter who wrote it, but for the few
-  functions in `Ineffective.Assumptions`, which can be turned off. This only leaves functions without code: those written in C, in the VM or in libraries it is shipped with. They are
-  the instructions all other code is made of, and what they do has to be written down somewhere.
-  This is the only place which says so. It must not contain anything that has code; a test ensures
+  functions in `Ineffective.Assumptions`, which can be turned off. This only leaves functions
+  without code: those written in C, in the VM or in libraries it is shipped with. They are the
+  instructions all other code is made of, and what they do has to be written down somewhere. This
+  is the only place which says so. It must not contain anything that has code; a test ensures
   this. `Ineffective.Primitive` adds how some of these functions pass on their arguments.
 
   ## Labels
