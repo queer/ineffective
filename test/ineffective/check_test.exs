@@ -10,7 +10,7 @@ defmodule Ineffective.CheckTest do
   end
   defmodule Shop.Prices do
     def fetch(item) do
-      IO.puts(item)
+      :erlang.display(item)
       1
     end
   end
@@ -18,7 +18,7 @@ defmodule Ineffective.CheckTest do
 
   defp check(rules, options \\ []) do
     modules = compile(@code)
-    Ineffective.check(Keyword.keys(modules), rules, [modules: modules] ++ options)
+    Ineffective.check(Keyword.keys(modules), rules, options(modules, options))
   end
 
   test "reports the same cause once, where it occurs" do
@@ -37,20 +37,21 @@ defmodule Ineffective.CheckTest do
 
   test "effects of callbacks count where the callback is given" do
     refute Enum.any?(
-             check([{"Shop.Cart", deny: :all}]),
+             check([{"Shop.Cart", deny: :all, allow: [:raise]}]),
              &(&1.function == {Shop.Cart, :map, 2})
            )
   end
 
   test "has no complaints if everything is allowed" do
     assert check([]) == []
-    assert check([{"Shop.Cart", deny: :all}], assume: [{"Shop.Prices", []}]) == []
+    rules = [{"Shop.Cart", deny: :all, allow: [:raise]}]
+    assert check(rules, assume: [{"Shop.Prices", []}]) == []
   end
 
   test "explains violations" do
     [violation] = check([{"Shop.Cart", deny: [:io]}])
     text = Ineffective.Report.explain(violation.function, violation.origin)
     assert text =~ "Shop.Cart.price/1 calls Shop.Prices.fetch/1 (sample.ex:5)"
-    assert text =~ "Shop.Prices.fetch/1 calls IO.puts/1 (sample.ex:9)"
+    assert text =~ "Shop.Prices.fetch/1 calls :erlang.display/1 (sample.ex:9)"
   end
 end

@@ -112,15 +112,18 @@ defmodule Ineffective.Guard do
   defp without_types(value, types),
     do: Map.reject(value, fn {key, _} -> Value.type(key) in types end)
 
-  # A symbol for a value without parts, or with parts that depend on its type.
+  # Values of unknown type have parts that depend on it, or none at all.
   defp of_types(value, types) do
     value
     |> Enum.map(fn {key, payload} ->
       case {Value.type(key), key, types} do
-        {:unknown, {:sym, _, _}, [type]} when type in [:list, :map, :tuple] ->
+        {:unknown, {name, _, _}, _} when name != :sym ->
+          %{key => payload}
+
+        {:unknown, _, [type]} when type in [:list, :map, :tuple] ->
           Value.project(%{key => payload}, {:type, type})
 
-        {:unknown, {:sym, _, _}, types} when types not in [[:atom], [:fun]] ->
+        {:unknown, _, types} when types not in [[:atom], [:fun]] ->
           Value.join(Enum.map(types, &Value.kind/1))
 
         {type, _, _} ->
@@ -306,7 +309,8 @@ defmodule Ineffective.Guard do
   end
 
   defp atom?(key), do: match?({:atom, _}, key)
-  defp known?(key), do: key != {:kind, :atom} and Value.type(key) != :unknown
+  # Whether it is certain which atom it is, if any.
+  defp known?(key), do: atom?(key) or Value.type(key) not in [:atom, :unknown]
 
   defp negate(value) do
     Map.new(value, fn {{:atom, boolean}, payload} -> {{:atom, not boolean}, payload} end)

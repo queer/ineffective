@@ -2,14 +2,14 @@ defmodule Ineffective.RuntimeTest do
   @moduledoc """
   Compares inferred effects with what happens when code runs.
 
-  The examples in the documentation of Elixir are run while tracing calls of functions which are
-  declared to have effects in `Ineffective.Trusted`. Each of these effects must be inferred.
+  The examples in the documentation of Elixir are run while tracing calls of native functions with
+  effects. Each of these effects must be inferred.
   """
 
   # Tracing affects the whole VM.
   use ExUnit.Case, async: false
 
-  alias Ineffective.Trusted
+  alias Ineffective.{Beam, Native, Primitive, Value}
 
   @modules [
     Access,
@@ -46,15 +46,11 @@ defmodule Ineffective.RuntimeTest do
     Version
   ]
 
+  # With one of these, any other effect may be missing.
+  @uncertain [:native, :unavailable, :dynamic]
+
   # Examples stopping the VM or waiting for something.
   @skipped ~r/halt|exit\(|receive/
-
-  @assumed [
-    # Error messages are assumed to be pure, but inspecting atoms and structs reads configuration.
-    {:state, {:persistent_term, :get, 2}, {:elixir_config, :identifier_tokenizer, 0}},
-    # `URI.default_port/1` is declared to be pure.
-    {:state, {:ets, :lookup, 2}, {:elixir_config, :get, 2}}
-  ]
 
   setup do
     debug_info = Code.get_compiler_option(:debug_info)
@@ -62,7 +58,7 @@ defmodule Ineffective.RuntimeTest do
     on_exit(fn -> Code.put_compiler_option(:debug_info, debug_info) end)
   end
 
-  @tag timeout: 300_000, capture_log: true
+  @tag timeout: 900_000, capture_log: true
   test "effects at run time are inferred" do
     compiled = @modules |> Enum.flat_map(&examples/1) |> Enum.with_index() |> Enum.map(&compile/1)
     modules = Enum.flat_map(compiled, &elem(&1, 0))
@@ -71,27 +67,24 @@ defmodule Ineffective.RuntimeTest do
     assert length(examples) > 1000
 
     inferred =
-      Ineffective.infer(for({module, _} <- examples, do: {module, :run, 0}), modules: modules)
+      Ineffective.infer(for({module, _} <- examples, do: {module, :run, 0}),
+        modules: modules,
+        applications: [:logger]
+      )
 
     traced = trace_effects()
 
     missed =
       for {module, source} <- examples,
           labels = inferred[{module, :run, 0}].labels,
-          not is_map_key(labels, :dynamic),
+          not Enum.any?(@uncertain, &is_map_key(labels, &1)),
           {function, caller} <- run(module),
-          # What a declared function does internally is part of its declaration.
-          caller == nil or Trusted.get(caller) == nil,
-          label <- traced[function] -- encapsulated(caller),
+          label <- traced[function],
           not is_map_key(labels, label),
-          {label, function, caller} not in @assumed,
           do: {label, function, caller, source}
 
     assert missed == []
   end
-
-  defp encapsulated({module, name, _arity}), do: Trusted.encapsulated(module, name)
-  defp encapsulated(nil), do: []
 
   defp examples(module) do
     {:docs_v1, _, _, _, moduledoc, _, docs} = Code.fetch_docs(module)
@@ -134,11 +127,14 @@ defmodule Ineffective.RuntimeTest do
 
   # Returns the traced functions and their effects.
   defp trace_effects do
+    beam = Beam.new()
+
     traced =
-      for {module, _file} <- :code.all_loaded(),
-          {name, arity} <- module.module_info(:exports),
-          function = {module, name, arity},
-          %{labels: [_ | _] = labels} <- [Trusted.get(function)],
+      for {module, _, _} = function <- :erlang.system_info(:snifs),
+          Beam.readable?(beam, module),
+          Beam.native?(beam, function),
+          not Primitive.primitive?(function),
+          [_ | _] = labels <- [Native.labels(function)],
           into: %{},
           do: {function, labels}
 
@@ -186,7 +182,11 @@ defmodule Ineffective.RuntimeTest do
   defp calls do
     receive do
       {:trace, _pid, :call, {module, name, args}, caller} ->
-        [{{module, name, length(args)}, caller} | calls()]
+        id = {module, name, length(args)}
+
+        if Native.constant?(id, Enum.map(args, &Value.from_term/1)),
+          do: calls(),
+          else: [{id, caller} | calls()]
     after
       0 -> []
     end

@@ -10,10 +10,10 @@ defmodule Ineffective.CacheTest do
   end
   """
 
-  defp check(code, path, assume \\ []) do
+  defp check(code, path, options \\ []) do
     modules = compile(code)
     rules = [{"App", deny: :all}]
-    options = [modules: modules, cache: path, assume: assume]
+    options = options(modules, [cache: path] ++ options)
 
     for violation <- Ineffective.check(Keyword.keys(modules), rules, options),
         do: {violation.function, violation.effect}
@@ -31,7 +31,7 @@ defmodule Ineffective.CacheTest do
   test "keeps what does not depend on the checked modules", %{path: path} do
     assert check(@code, path) == []
     summaries = summaries(path)
-    assert is_map_key(summaries, {Enum, :map, 2})
+    assert Enum.any?(Map.keys(summaries), &match?({:variant, {Enum, :map, 2}, _}, &1))
     refute Enum.any?(Map.keys(summaries), &match?({App, _, _}, &1))
   end
 
@@ -44,24 +44,25 @@ defmodule Ineffective.CacheTest do
 
   test "changes to the checked modules are noticed", %{path: path} do
     check(@code, path)
-    changed = String.replace(@code, "&String.upcase/1", "&IO.puts/1")
+    changed = String.replace(@code, "&String.upcase/1", "&:erlang.display/1")
     assert check(changed, path) == [{{App, :run, 1}, :io}]
   end
 
   test "new implementations of protocols are noticed", %{path: path} do
-    assert check("defmodule App do\ndef run, do: to_string(hd(:erlang.nodes()))\nend", path) != []
+    assert check("defmodule App do\ndef run, do: to_charlist(hd(:erlang.nodes()))\nend", path) !=
+             []
 
-    code = "defmodule App do\ndef run(x), do: to_string(:maps.get(:a, x))\nend\n"
+    code = "defmodule App do\ndef run(x), do: to_charlist(:maps.get(:a, x))\nend\n"
     assert check(code, path) == []
 
     implementation = """
     defmodule Loud do
       defstruct []
-      defimpl String.Chars, do: def(to_string(_), do: IO.puts(1) && "")
+      defimpl List.Chars, do: def(to_charlist(_), do: :erlang.display(1) && ~c"")
     end
     """
 
-    unknown = "defmodule App do\ndef run, do: to_string(Process.get(:a))\nend\n"
+    unknown = "defmodule App do\ndef run, do: to_charlist(Process.get(:a))\nend\n"
     refute {{App, :run, 0}, :io} in check(unknown, path)
     assert {{App, :run, 0}, :io} in check(unknown <> implementation, path)
     refute {{App, :run, 0}, :io} in check(unknown, path)
@@ -69,7 +70,7 @@ defmodule Ineffective.CacheTest do
 
   test "new modules with a generated function are noticed", %{path: path} do
     code = "defmodule App do\ndef run, do: Process.get(:a).__unusual__()\nend\n"
-    other = "defmodule Other do\ndef __unusual__, do: IO.puts(1)\nend"
+    other = "defmodule Other do\ndef __unusual__, do: :erlang.display(1)\nend"
     assert {{App, :run, 0}, :dynamic} in check(code, path)
     assert {{App, :run, 0}, :io} in check(code <> other, path)
     assert {{App, :run, 0}, :dynamic} in check(code, path)
@@ -77,12 +78,12 @@ defmodule Ineffective.CacheTest do
 
   test "changed assumptions are noticed", %{path: path} do
     check(@code, path)
-    assert check(@code, path, [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]
+    assert check(@code, path, assume: [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]
   end
 
   test "changed declarations are noticed", %{path: path} do
     modules = compile(@code)
-    options = [modules: modules, cache: path]
+    options = options(modules, cache: path)
     rules = [{"App", deny: [:custom]}]
 
     check = fn functions ->

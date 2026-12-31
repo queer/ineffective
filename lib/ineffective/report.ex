@@ -49,7 +49,7 @@ defmodule Ineffective.Report do
       :apply ->
         "calling #{subject}"
 
-      {kind, name} when kind in [:remote, :callback] ->
+      {:remote, name} ->
         "#{name} in the module given by #{subject}"
 
       :apply_mfa ->
@@ -64,12 +64,6 @@ defmodule Ineffective.Report do
       {:dispatch_struct, protocol, name} ->
         "#{inspect(protocol)}.#{name} for a struct of type #{subject}"
 
-      {:callbacks, _behaviour} ->
-        "the callbacks of the module given by #{subject}"
-
-      op when op in [:start_children, :start_child] ->
-        "starting the children given by #{subject}"
-
       op when op in [:reach, :reach_known] ->
         "functions found in #{subject}"
     end
@@ -81,12 +75,16 @@ defmodule Ineffective.Report do
         {:param, index} ->
           "argument #{index + 1}"
 
+        {:returned, index, _op} ->
+          "what is returned by something in argument #{index + 1}"
+
         {:result, op, head} ->
           "the result of (" <> latent(op, head) <> ")"
       end
 
     List.foldr(path, root, fn
       {:elem, index}, acc -> "element #{index} of #{acc}"
+      {:elem, index, _size, _tag}, acc -> "element #{index} of #{acc}"
       {:key, key}, acc -> "#{inspect(key)} of #{acc}"
       :head, acc -> "the elements of #{acc}"
       :tail, acc -> "the tail of #{acc}"
@@ -113,28 +111,29 @@ defmodule Ineffective.Report do
   defp callable?({module, _name, arity}) when is_atom(module) and is_integer(arity), do: true
   defp callable?(_callee), do: false
 
+  defp callee(:provided),
+    do: "calls a function or protocol for something found in a message or in state"
+
   defp callee(:receive), do: "receives a message"
   defp callee(:declared), do: "is declared to have the effect"
   defp callee(:reraise), do: "raises an exception again"
   defp callee({:latent, _op}), do: "calls something given as an argument"
+
+  defp callee({:unavailable, module}),
+    do: "calls #{inspect(module)}, which does not exist or has no debug info"
+
   defp callee({:unknown, reason}), do: unknown(reason)
   defp callee(id), do: "calls #{function(id)}"
 
-  defp unknown(:value), do: "calls a function that cannot be determined"
-  defp unknown(:depth), do: "has too many nested callbacks to be analysed"
-  defp unknown(:child), do: "starts a child in a way only the supervisor knows"
-  defp unknown(:nif_start), do: "is implemented in native code"
   defp unknown(:apply_mfa), do: "calls a module that cannot be determined"
   defp unknown({:apply_name, module}), do: "calls an unknown function of #{inspect(module)}"
-  defp unknown({:callbacks, _}), do: "uses a callback module that cannot be determined"
 
-  defp unknown({:remote, name, arity}),
-    do: "calls #{name}/#{arity} in a module that cannot be determined"
+  defp unknown({:any_module, name, arity}),
+    do: "calls #{name}/#{arity} of a module that cannot be determined"
 
-  defp unknown({:module, module}),
-    do: "calls #{inspect(module)}, which is unavailable or has no debug info"
+  defp unknown({:any_struct, name, arity}),
+    do: "calls #{name}/#{arity} for a struct that cannot be determined"
 
-  defp unknown({_, _, _} = id), do: "calls #{function(id)}, which is not defined"
   defp unknown(name), do: "uses the unknown primitive #{inspect(name)}"
 
   defp location({nil, _line}), do: ""

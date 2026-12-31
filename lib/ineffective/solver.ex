@@ -7,12 +7,20 @@ defmodule Ineffective.Solver do
   of something it uses has grown. This ends as summaries only grow and the domain is finite.
   """
 
-  alias Ineffective.{Beam, Call, Declaration, Effects, Eval, Spec, Trusted, Value}
+  alias Ineffective.{Beam, Call, Declaration, Effects, Eval, Memo, Value}
 
   # Summaries growing this many times lose their structure to speed up convergence.
   @max_updates 4
 
-  @type key :: Ineffective.Core.id() | {:reach, Ineffective.Core.id()}
+  # Besides functions, there are summaries for a function called with certain arguments, for one that
+  # is called with nothing known about its arguments, for a function of any module or struct, and for
+  # any function of a module.
+  @type key ::
+          Ineffective.Core.id()
+          | {:variant, Ineffective.Core.id(), Call.selection()}
+          | {:reach, key}
+          | {:any_module | :any_struct, atom, arity}
+          | {:any_function, module, arity | :any}
   @type summaries :: %{key => Call.summary()}
 
   # `dependents` tells which summaries use a given one.
@@ -36,13 +44,14 @@ defmodule Ineffective.Solver do
       assumed: assumed,
       declared: declared,
       summaries: known,
+      lasting: %Memo{},
       updates: %{},
       # Which summaries use a given one.
       dependents: %{},
       # Summaries to compute again.
       outdated: MapSet.new(),
-      # Those that once had too many latent effects. They stay merged, so that summaries only grow.
-      crowded: MapSet.new(),
+      # Which latent effects of a summary are merged as there are too many, see `Call.crowded/2`.
+      crowded: %{},
       # Summaries that may still change, in the order of their discovery, most recent first.
       open: [],
       positions: %{},
@@ -105,14 +114,19 @@ defmodule Ineffective.Solver do
   end
 
   defp evaluate(solver, key) do
-    state = struct!(Call, Map.take(solver, [:beam, :summaries, :assumed, :declared]))
-    {effects, value, %{depends: depends}} = summarize(state, key)
+    state = struct!(Call, Map.take(solver, [:beam, :summaries, :assumed, :declared, :lasting]))
+    {effects, value, state} = summarize(state, key)
+
+    previous = Map.get(solver.summaries, key, %{effects: Effects.none(), value: Value.none()})
+    effects = Effects.join(previous.effects, effects)
+    crowded = Call.crowded(effects, Map.get(solver.crowded, key, MapSet.new()))
+    {effects, %{depends: depends, lasting: lasting}} = Call.limit_latent(state, effects, crowded)
 
     solver =
-      solver
+      %{solver | lasting: lasting, crowded: Map.put(solver.crowded, key, crowded)}
       |> Map.update!(:outdated, &MapSet.delete(&1, key))
       |> add_dependencies(key, depends)
-      |> update(key, effects, value)
+      |> update(key, previous, %{effects: effects, value: Value.join(previous.value, value)})
 
     Enum.reduce(depends, {solver, :none}, fn dependency, {solver, lowest} ->
       {solver, position} = follow(solver, dependency)
@@ -120,17 +134,9 @@ defmodule Ineffective.Solver do
     end)
   end
 
-  defp update(solver, key, effects, value) do
-    previous = Map.get(solver.summaries, key, %{effects: Effects.none(), value: Value.none()})
+  defp update(solver, key, previous, joined) do
     updates = Map.get(solver.updates, key, 0)
-
-    joined = Effects.join(previous.effects, effects)
-    crowded? = key in solver.crowded or Call.too_many_latent?(joined)
-    joined = if crowded?, do: Effects.merge_latent(joined), else: joined
-    crowded = if crowded?, do: MapSet.put(solver.crowded, key), else: solver.crowded
-    solver = %{solver | updates: Map.put(solver.updates, key, updates + 1), crowded: crowded}
-
-    joined = %{effects: joined, value: Value.join(previous.value, value)}
+    solver = put_in(solver.updates[key], updates + 1)
     settled = bound(joined, &Value.normalize/1)
     # A summary which does not grow anymore keeps its structure, however long that took.
     widen? = updates > @max_updates and not same?(settled, previous)
@@ -144,6 +150,7 @@ defmodule Ineffective.Solver do
       %{
         solver
         | summaries: Map.put(solver.summaries, key, summary),
+          lasting: Memo.changed(solver.lasting, key),
           outdated: MapSet.union(solver.outdated, outdated)
       }
     end
@@ -173,57 +180,20 @@ defmodule Ineffective.Solver do
 
   defp summarize(state, {:reach, id}), do: Call.reach_summary(state, id)
 
-  defp summarize(state, {module, _, _} = id) do
-    function = Beam.function(state.beam, id)
-    {effects, value, state} = Eval.summary(%{state | module: module}, function)
+  defp summarize(state, {kind, _name, _arity} = key) when kind in [:any_module, :any_struct],
+    do: Call.any_module_summary(state, key)
 
-    {effects, state} = Call.limit_latent(state, effects)
-    effects = %{effects | labels: observable(state.beam, id, effects.labels)}
+  defp summarize(state, {:any_function, module, arity}),
+    do: Call.any_function_summary(state, module, arity)
+
+  defp summarize(state, {:variant, id, selection}), do: summarize(state, id, selection)
+  defp summarize(state, id), do: summarize(state, id, %{})
+
+  defp summarize(state, id, selection) do
+    function = Beam.function(state.beam, id)
+    {effects, value, state} = Eval.summary(state, function, selection)
     declaration = Declaration.get(state.declared, state.beam, id)
     effects = Declaration.apply_to(effects, declaration, [{function.site, :declared}])
-    {effects, refine(state.beam, id, value), state}
+    {effects, value, state}
   end
-
-  # Where inference lost track of a value, the typespec may still tell what it looks like.
-  defp refine(beam, {module, name, _} = id, value) when is_atom(name) and value != %{} do
-    if Beam.standard?(beam, module) do
-      case Spec.primitive_result(beam, id) do
-        {:ok, result} -> result
-        :error -> refine_opaque(beam, id, value)
-      end
-    else
-      value
-    end
-  end
-
-  defp refine(_beam, _id, value), do: value
-
-  defp refine_opaque(beam, id, %{opaque: capabilities} = value) do
-    value
-    |> Map.delete(:opaque)
-    |> Value.join(Spec.result(beam, id, Value.opaque(capabilities)))
-  end
-
-  defp refine_opaque(_beam, _id, value), do: value
-
-  defp observable(beam, {module, name, _} = id, labels) do
-    labels = Effects.drop(labels, Trusted.encapsulated(module, name))
-
-    cond do
-      not Beam.standard?(beam, module) ->
-        labels
-
-      not bang?(name) ->
-        Effects.drop(labels, [:raise])
-
-      Enum.any?(Map.keys(labels), &(&1 == :raise or match?({:raise, _}, &1))) ->
-        labels
-
-      true ->
-        Map.put(labels, :raise, [{Beam.function(beam, id).site, {:erlang, :error, 1}}])
-    end
-  end
-
-  defp bang?(name) when is_atom(name), do: name |> Atom.to_string() |> String.ends_with?("!")
-  defp bang?({:fn, _, _, _}), do: false
 end

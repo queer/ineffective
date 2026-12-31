@@ -10,6 +10,10 @@ defmodule Ineffective.Core do
   own whose first parameters are the variables it captures. The rest of the analysis therefore
   only knows one kind of function.
 
+  Every variable has a name of its own within a function, unlike in Core Erlang. A parameter tested
+  by a guard has the same name in the guard and in the body, so what a guard says about its value
+  also holds there.
+
   ## Expressions
 
       {:value, value}                              a literal
@@ -23,6 +27,7 @@ defmodule Ineffective.Core do
       {:seq, expr, body}
       {:case, expr, [{patterns, guard, body}]}     the guard is an expression, see `Ineffective.Guard`
       {:element, index, expr}                      `elem/2` with a literal, zero-based index
+      {:put_element, index, size | nil, expr, expr}    `put_elem/3` with such an index
       {:apply, site, fun, args}
       {:call, site, module, name, args}
       {:primop, site, name, args}
@@ -40,12 +45,43 @@ defmodule Ineffective.Core do
 
   alias Ineffective.Value
 
+  @type_checks [
+    :is_atom,
+    :is_binary,
+    :is_bitstring,
+    :is_float,
+    :is_function,
+    :is_integer,
+    :is_list,
+    :is_map,
+    :is_number,
+    :is_pid,
+    :is_port,
+    :is_reference,
+    :is_tuple
+  ]
+
   @type id :: {module, name, arity}
   @type name :: atom | {:fn, atom, arity, pos_integer}
   @type site :: {file :: String.t() | nil, line :: non_neg_integer}
+  @typedoc """
+  The indices of parameters that select a clause by being compared with atoms, of those whose type is
+  tested anywhere, and of those passed on to another function, with their position there.
+
+  Types are tested by matching a pattern of some type, or by a check such as `is_list/1`.
+  """
+  @type selectors :: %{
+          atoms: [non_neg_integer],
+          types: [{non_neg_integer, type_test}],
+          passed: [{non_neg_integer, id, non_neg_integer}]
+        }
+
+  @type type_test :: :checked | {:matched, atom}
+
   @type function_ir :: %{
           params: [term],
           captures: non_neg_integer,
+          selectors: selectors,
           body: tuple | atom,
           site: site
         }
@@ -65,6 +101,11 @@ defmodule Ineffective.Core do
           function: {name, arity},
           site: {nil, 0},
           letrecs: %{},
+          # The sizes of tuples in variables, as far as a pattern tells.
+          sizes: %{},
+          # What variables are called here, and how often their names were bound, see `bind/2`.
+          names: %{},
+          bound: %{},
           module?: module?
         }
 
@@ -73,17 +114,152 @@ defmodule Ineffective.Core do
   end
 
   defp lift(id, captures, fun, scope, functions) do
-    scope = at(scope, fun)
-    params = captures ++ Enum.map(:cerl.fun_vars(fun), &:cerl.var_name/1)
+    scope = scope |> at(fun) |> bind(:cerl.fun_vars(fun))
+    params = captures ++ names(:cerl.fun_vars(fun), scope)
     {body, functions} = expr(:cerl.fun_body(fun), scope, functions)
 
     Map.put(functions, id, %{
       params: params,
       captures: length(captures),
-      body: body,
+      selectors: selectors(params, body),
+      body: if(stub?(body), do: :native, else: body),
       site: scope.site
     })
   end
+
+  # Finds out which parameters decide what a function does, as far as that is visible in its body.
+  defp selectors(params, body) do
+    indices = params |> Enum.with_index() |> Map.new()
+    selectors = %{atoms: [], types: [], passed: []}
+
+    selectors =
+      with {:case, subject, clauses} <- body do
+        atoms =
+          for {index, patterns} <- compared(subject, clauses, indices),
+              Enum.any?(patterns, &atom?/1),
+              do: index
+
+        %{selectors | atoms: atoms}
+      else
+        _ -> selectors
+      end
+
+    body
+    |> uses(indices, selectors)
+    |> Map.new(fn {kind, found} -> {kind, Enum.uniq(found)} end)
+  end
+
+  defp uses({:value, _}, _indices, acc), do: acc
+
+  defp uses({:case, subject, clauses}, indices, acc) do
+    compared = compared(subject, clauses, indices)
+
+    types =
+      for {index, patterns} <- compared,
+          pattern <- patterns,
+          type = pattern_type(pattern),
+          do: {index, {:matched, type}}
+
+    acc = uses(subject, indices, %{acc | types: types ++ acc.types})
+
+    # A clause gives its own names to what it matches.
+    clauses
+    |> Enum.with_index()
+    |> Enum.reduce(acc, fn {{_patterns, guard, body}, position}, acc ->
+      names =
+        for {index, patterns} <- compared,
+            {:ok, name} <- [bound(Enum.at(patterns, position))],
+            into: indices,
+            do: {name, index}
+
+      uses([guard, body], names, acc)
+    end)
+  end
+
+  defp uses({:call, _, {:value, module}, {:value, name}, args}, indices, acc) do
+    acc =
+      case {Map.keys(module), Map.keys(name), args} do
+        {[{:atom, :erlang}], [{:atom, name}], [{:var, var}]}
+        when is_map_key(indices, var) and name in @type_checks ->
+          update_in(acc.types, &[{indices[var], :checked} | &1])
+
+        {[{:atom, module}], [{:atom, name}], _} ->
+          passed(acc, {module, name, length(args)}, args, indices)
+
+        _ ->
+          acc
+      end
+
+    uses(args, indices, acc)
+  end
+
+  defp uses({:apply, _, {:fun, id, captured}, args}, indices, acc),
+    do: uses(args, indices, passed(acc, id, Enum.map(captured, &{:var, &1}) ++ args, indices))
+
+  defp uses(ir, indices, acc) when is_tuple(ir), do: uses(Tuple.to_list(ir), indices, acc)
+
+  defp uses(irs, indices, acc) when is_list(irs),
+    do: Enum.reduce(irs, acc, &uses(&1, indices, &2))
+
+  defp uses(_other, _indices, acc), do: acc
+
+  defp passed(acc, id, args, indices) do
+    passed =
+      for {{:var, var}, position} <- Enum.with_index(args),
+          is_map_key(indices, var),
+          do: {indices[var], id, position}
+
+    update_in(acc.passed, &(passed ++ &1))
+  end
+
+  defp bound({:var, name}), do: {:ok, name}
+  defp bound({:alias, name, _pattern}), do: {:ok, name}
+  defp bound(_pattern), do: :error
+
+  # The parameters which are matched by a `case`, with their patterns.
+  defp compared(subject, clauses, indices) do
+    subjects = with {:values, subjects} <- subject, do: subjects, else: (_ -> [subject])
+
+    for {{:var, name}, position} <- Enum.with_index(subjects),
+        is_map_key(indices, name),
+        do:
+          {indices[name],
+           Enum.map(clauses, fn {patterns, _, _} -> Enum.at(patterns, position) end)}
+  end
+
+  defp pattern_type({:var, _}), do: nil
+  defp pattern_type({:alias, _, pattern}), do: pattern_type(pattern)
+  defp pattern_type({:cons, _, _}), do: :list
+  defp pattern_type({:binary, _}), do: :bitstring
+  defp pattern_type({:record, _}), do: :tuple
+  defp pattern_type({type, _}) when type in [:tuple, :map], do: type
+
+  defp pattern_type({:const, term}),
+    do: term |> Value.from_term() |> Map.keys() |> hd() |> Value.type()
+
+  defp atom?({:const, atom}), do: is_atom(atom)
+  defp atom?(_pattern), do: false
+
+  # A function which is replaced by native code when it is loaded only raises this error, or is marked
+  # by the compiler.
+  defp stub?({:seq, {:primop, _, :nif_start, _}, _body}), do: true
+
+  defp stub?({:call, _, {:value, module}, {:value, name}, _}),
+    do: is_map_key(module, {:atom, :erlang}) and is_map_key(name, {:atom, :nif_error})
+
+  defp stub?({:let, _, _, body}), do: stub?(body)
+  defp stub?({:seq, _, body}), do: stub?(body)
+
+  defp stub?({:case, _, clauses}) do
+    {failing, others} = Enum.split_with(clauses, fn {_, _, body} -> failure?(body) end)
+
+    others != [] and length(failing) <= 1 and
+      Enum.all?(others, fn {_, _, body} -> stub?(body) end)
+  end
+
+  defp stub?(_body), do: false
+
+  defp failure?(body), do: body == :crash or match?({:primop, _, :match_fail, _}, body)
 
   # The accumulator of all functions below is the map of lifted functions.
 
@@ -137,8 +313,9 @@ defmodule Ineffective.Core do
 
       :let ->
         {arg, acc} = expr(:cerl.let_arg(node), scope, acc)
+        scope = bind(scope, :cerl.let_vars(node))
         {body, acc} = expr(:cerl.let_body(node), scope, acc)
-        {{:let, names(:cerl.let_vars(node)), arg, body}, acc}
+        {{:let, names(:cerl.let_vars(node), scope), arg, body}, acc}
 
       :seq ->
         {arg, acc} = expr(:cerl.seq_arg(node), scope, acc)
@@ -150,7 +327,10 @@ defmodule Ineffective.Core do
 
       :case ->
         {arg, acc} = expr(:cerl.case_arg(node), scope, acc)
-        {clauses, acc} = Enum.map_reduce(:cerl.case_clauses(node), acc, &clause(&1, scope, &2))
+
+        {clauses, acc} =
+          Enum.map_reduce(:cerl.case_clauses(node), acc, &clause(&1, arg, scope, &2))
+
         {{:case, arg, clauses}, acc}
 
       :apply ->
@@ -167,10 +347,13 @@ defmodule Ineffective.Core do
 
       :try ->
         {arg, acc} = expr(:cerl.try_arg(node), scope, acc)
-        {body, acc} = expr(:cerl.try_body(node), scope, acc)
-        {handler, acc} = expr(:cerl.try_handler(node), scope, acc)
-        vars = names(:cerl.try_vars(node))
-        {{:try, arg, vars, body, names(:cerl.try_evars(node)), handler}, acc}
+        body_scope = bind(scope, :cerl.try_vars(node))
+        {body, acc} = expr(:cerl.try_body(node), body_scope, acc)
+        handler_scope = bind(scope, :cerl.try_evars(node))
+        {handler, acc} = expr(:cerl.try_handler(node), handler_scope, acc)
+
+        {{:try, arg, names(:cerl.try_vars(node), body_scope), body,
+          names(:cerl.try_evars(node), handler_scope), handler}, acc}
 
       :catch ->
         {body, acc} = expr(:cerl.catch_body(node), scope, acc)
@@ -185,7 +368,20 @@ defmodule Ineffective.Core do
     end
   end
 
-  defp variable(name, _scope), do: {:var, name}
+  defp variable(name, scope), do: {:var, Map.fetch!(scope.names, name)}
+
+  # A variable may have the name of another one it hides. It gets a different one, as the hidden one
+  # can still be used by a function defined before.
+  defp bind(scope, vars) do
+    for var <- vars, name = :cerl.var_name(var), reduce: scope do
+      %{names: names, bound: bound} = scope ->
+        count = Map.get(bound, name, 0)
+        new = if count == 0, do: name, else: {name, count}
+        %{scope | names: Map.put(names, name, new), bound: Map.put(bound, name, count + 1)}
+    end
+  end
+
+  defp names(vars, scope), do: Enum.map(vars, &Map.fetch!(scope.names, :cerl.var_name(&1)))
 
   defp map(node, scope, acc) do
     {base, acc} =
@@ -238,9 +434,33 @@ defmodule Ineffective.Core do
           _ -> {{:call, scope.site, module, name, args}, acc}
         end
 
+      {{{:ok, :erlang}, {:ok, :setelement}}, [index, _, _]} ->
+        with {:ok, n} when is_integer(n) and n > 0 <- literal(index) do
+          [_index, tuple, new] = args
+          size = with {:var, name} <- tuple, do: scope.sizes[name], else: (_ -> nil)
+          {{:put_element, n - 1, size, tuple, new}, acc}
+        else
+          _ -> {{:call, scope.site, module, name, args}, acc}
+        end
+
+      {{{:ok, :erlang}, {:ok, :make_fun}}, [fun_module, fun_name, arity]} ->
+        with {:ok, arity} when arity in 0..255 <- literal(arity),
+             true <- Enum.all?([fun_module, fun_name], &(:cerl.type(&1) in [:literal, :var])) do
+          closure(external(node, fun_module, fun_name, arity), scope, acc)
+        else
+          _ -> {{:call, scope.site, module, name, args}, acc}
+        end
+
       _ ->
         {{:call, scope.site, module, name, args}, acc}
     end
+  end
+
+  # `&module.name/1` is `fn x -> module.name(x) end`. Names of other variables are never negative.
+  defp external(node, module, name, arity) do
+    vars = for index <- 1..arity//1, do: :cerl.c_var(-index)
+    call = :cerl.copy_ann(node, :cerl.c_call(module, name, vars))
+    :cerl.copy_ann(node, :cerl.c_fun(vars, call))
   end
 
   defp closure(node, scope, acc) do
@@ -283,7 +503,7 @@ defmodule Ineffective.Core do
         with({_id, captures} <- Map.get(scope.letrecs, function, []), do: captures)
 
       name ->
-        [name]
+        [Map.fetch!(scope.names, name)]
     end)
     |> Enum.uniq()
     |> Enum.sort()
@@ -329,37 +549,69 @@ defmodule Ineffective.Core do
   defp drop_used(node, :binary), do: :cerl.make_list(:cerl.binary_segments(node))
   defp drop_used(node, _type), do: node
 
-  defp clause(node, scope, acc) do
+  # A clause has a name for what it matches, but its guard often uses the one from before. Only the new
+  # one is kept, so that everything known about the value is found there.
+  defp clause(node, subject, scope, acc) do
+    scope = bind(scope, :cerl.clause_vars(node))
+    patterns = Enum.map(:cerl.clause_pats(node), &pattern(&1, scope))
+    subjects = with {:values, subjects} <- subject, do: subjects, else: (_ -> [subject])
+    renamed = renamed(subjects, patterns)
+
+    scope = %{
+      scope
+      | names: Map.new(scope.names, fn {key, name} -> {key, Map.get(renamed, name, name)} end),
+        sizes: Enum.into(sizes(subjects, patterns), scope.sizes)
+    }
+
     {guard, acc} = expr(:cerl.clause_guard(node), scope, acc)
     {body, acc} = expr(:cerl.clause_body(node), scope, acc)
-    {{Enum.map(:cerl.clause_pats(node), &pattern/1), guard, body}, acc}
+    {{patterns, guard, body}, acc}
   end
 
-  defp pattern(node) do
+  defp renamed(subjects, patterns) do
+    for {{:var, name}, pattern} <- Enum.zip(subjects, patterns),
+        {:ok, new} <- [bound(pattern)],
+        into: %{},
+        do: {name, new}
+  end
+
+  defp sizes(subjects, patterns) do
+    for {subject, pattern} <- Enum.zip(subjects, patterns),
+        {:tuple, elements} <- [unalias(pattern)],
+        {:ok, name} <- [bound(subject), bound(pattern)],
+        do: {name, length(elements)}
+  end
+
+  defp unalias({:alias, _name, pattern}), do: unalias(pattern)
+  defp unalias(pattern), do: pattern
+
+  defp pattern(node, scope) do
     case :cerl.type(node) do
       :var ->
-        {:var, :cerl.var_name(node)}
+        variable(:cerl.var_name(node), scope)
 
       :alias ->
-        {:alias, :cerl.var_name(:cerl.alias_var(node)), pattern(:cerl.alias_pat(node))}
+        [name] = names([:cerl.alias_var(node)], scope)
+        {:alias, name, pattern(:cerl.alias_pat(node), scope)}
 
       :literal ->
         constant(:cerl.concrete(node))
 
       :tuple ->
-        {:tuple, Enum.map(:cerl.tuple_es(node), &pattern/1)}
+        {:tuple, Enum.map(:cerl.tuple_es(node), &pattern(&1, scope))}
 
       :cons ->
-        {:cons, pattern(:cerl.cons_hd(node)), pattern(:cerl.cons_tl(node))}
+        {:cons, pattern(:cerl.cons_hd(node), scope), pattern(:cerl.cons_tl(node), scope)}
 
       :map ->
-        {:map, Enum.map(:cerl.map_es(node), &{pattern_key(&1), pattern(:cerl.map_pair_val(&1))})}
+        {:map,
+         Enum.map(:cerl.map_es(node), &{pattern_key(&1), pattern(:cerl.map_pair_val(&1), scope)})}
 
       :binary ->
-        {:binary, names(:cerl_trees.variables(node))}
+        {:binary, names(:cerl.pat_vars(node), scope)}
 
       :record ->
-        {:record, names(:cerl_trees.variables(node))}
+        {:record, names(:cerl.pat_vars(node), scope)}
     end
   end
 
@@ -379,8 +631,6 @@ defmodule Ineffective.Core do
   defp literal(node) do
     if :cerl.is_literal(node), do: {:ok, :cerl.concrete(node)}, else: :error
   end
-
-  defp names(vars), do: Enum.map(vars, &if(is_tuple(&1), do: :cerl.var_name(&1), else: &1))
 
   defp generated?(node), do: :compiler_generated in :cerl.get_ann(node)
 

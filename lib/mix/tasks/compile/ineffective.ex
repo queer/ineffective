@@ -50,6 +50,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
         handles: []
       )
 
+    config = [applications: applications()] ++ config
     fingerprint = fingerprint(config)
 
     diagnostics =
@@ -77,6 +78,32 @@ defmodule Mix.Tasks.Compile.Ineffective do
   def project_modules do
     for file <- Path.wildcard(Path.join(Mix.Project.compile_path(), "*.beam")),
         do: file |> Path.basename(".beam") |> String.to_atom()
+  end
+
+  @doc false
+  # What the project uses at runtime. Its own `.app` file is written after this compiler has run.
+  def applications do
+    project = Mix.Project.get!()
+    config = Mix.Project.config()
+
+    application =
+      if function_exported?(project, :application, 0), do: project.application(), else: []
+
+    listed =
+      Keyword.take(application, [:applications, :extra_applications, :included_applications])
+
+    dependencies =
+      for dependency <- config[:deps] || [],
+          options = dependency |> Tuple.to_list() |> List.last(),
+          not (is_list(options) and options[:runtime] == false),
+          do: elem(dependency, 0)
+
+    # An application can be listed as `{name, :optional}`.
+    names =
+      for application <- Enum.concat(Keyword.values(listed)),
+          do: if(is_tuple(application), do: elem(application, 0), else: application)
+
+    [config[:app] | names ++ dependencies]
   end
 
   defp check(config) do

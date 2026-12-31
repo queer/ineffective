@@ -3,7 +3,7 @@ defmodule Ineffective do
   Compile-time effect inference and checking for unmodified Elixir code.
 
   Every function has an *effect signature*: a set of effects such as `:io` or `:net` (see
-  `Ineffective.Trusted` for all of them), and the effects it takes over from its arguments.
+  `Ineffective.Native` for all of them), and the effects it takes over from its arguments.
   Signatures are inferred from compiled modules. No annotations are needed.
 
   What a project declares is a policy, which allows or denies effects in parts of its code. See
@@ -66,10 +66,15 @@ defmodule Ineffective do
     * `:effects` - a keyword list with the effects of a project and patterns for functions which
       have them, in addition to their other ones. See `Ineffective.Declaration`.
     * `:handles` - the same for functions which handle an effect, so that callers do not have it
+    * `:applications` - the applications which the code uses at runtime. Those they depend on are
+      added. When a function is called on a module which is only known at runtime, it can be any
+      module of these. All modules in the code path are considered by default, which includes Mix.
   """
   @spec infer([mfa], keyword) :: %{mfa => Effects.t()}
   def infer(functions, options \\ []) do
-    with_beam(options, fn beam, assumed, declared ->
+    modules = functions |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    with_beam(modules, options, fn beam, assumed, declared ->
       functions = Enum.filter(functions, &Beam.function?(beam, &1))
       %{summaries: summaries} = Solver.run(beam, functions, assumed, declared)
       Map.new(functions, &{&1, Effects.forget_types(summaries[&1].effects)})
@@ -89,7 +94,7 @@ defmodule Ineffective do
     rules = Policy.parse!(rules, known)
     {cache, options} = Keyword.pop(options, :cache)
 
-    with_beam(options, fn beam, assumed, declared ->
+    with_beam(modules, options, fn beam, assumed, declared ->
       Enum.each(modules, &Declaration.validate!(beam, &1, known))
 
       functions =
@@ -160,11 +165,24 @@ defmodule Ineffective do
 
   defp denied?(_rules, _unknown, _effect), do: false
 
-  defp with_beam(options, fun) do
-    options = Keyword.validate!(options, modules: [], assume: [], effects: [], handles: [])
+  defp with_beam(modules, options, fun) do
+    options =
+      Keyword.validate!(options,
+        modules: [],
+        assume: [],
+        effects: [],
+        handles: [],
+        applications: nil
+      )
+
     known = Declaration.known(options[:effects])
     assumed = Map.new(options[:assume], &parse_assumption!(&1, known))
     beam = Beam.new(options[:modules])
+
+    beam =
+      if options[:applications],
+        do: Beam.limit_to(beam, options[:applications], modules),
+        else: beam
 
     try do
       fun.(beam, assumed, Declaration.parse!(beam, options[:effects], options[:handles]))

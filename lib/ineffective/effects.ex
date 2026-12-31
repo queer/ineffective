@@ -4,7 +4,7 @@ defmodule Ineffective.Effects do
 
   There are two kinds:
 
-    * *labels* such as `:io`, which name an effect. See `Ineffective.Trusted` for a list.
+    * *labels* such as `:io`, which name an effect. See `Ineffective.Native` for a list.
     * *latent* effects: the effects of a call that depends on a parameter. They make signatures
       polymorphic. `Enum.map/2` has the latent effect of calling its second argument.
 
@@ -113,26 +113,31 @@ defmodule Ineffective.Effects do
   def merge_latent(effects) do
     {on_parameters, latent} =
       Map.split_with(effects.latent, fn {{_, head, _}, _} ->
-        match?([{:sym, {:param, _}, _}], Map.keys(head))
+        match?([{:sym, root, _}] when elem(root, 0) in [:param, :returned], Map.keys(head))
       end)
 
     merged =
       on_parameters
-      |> Enum.group_by(fn {{op, head, _}, _} -> {op, Value.merge_symbols(head)} end)
-      |> Enum.map(fn {{op, head}, group} ->
-        handled =
-          group
-          |> Enum.map(fn {{_, _, handled}, _} -> handled end)
-          |> Enum.reduce(fn left, right -> Enum.filter(left, &(&1 in right)) end)
-
-        key = {op, head, handled}
-
-        group
-        |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)
-        |> Enum.reduce(&join(&2, &1))
+      |> Enum.group_by(fn {{op, head, _}, _} -> {op, Value.merge_roots(head)} end)
+      |> Enum.map(fn
+        {_, [{key, payload}]} -> %{labels: %{}, latent: %{key => payload}}
+        {{op, head}, group} -> merge_group(op, head, group)
       end)
 
     Enum.reduce(merged, %{effects | latent: latent}, &join(&2, &1))
+  end
+
+  defp merge_group(op, head, group) do
+    handled =
+      group
+      |> Enum.map(fn {{_, _, handled}, _} -> handled end)
+      |> Enum.reduce(fn left, right -> Enum.filter(left, &(&1 in right)) end)
+
+    key = {op, head, handled}
+
+    group
+    |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)
+    |> Enum.reduce(&join(&2, &1))
   end
 
   def pop_label(effects, label) do
@@ -155,7 +160,7 @@ defmodule Ineffective.Effects do
 
   @doc "Whether an exception could be among the effects."
   def may_raise?(effects, exception) do
-    is_map_key(effects.labels, exception) or is_map_key(effects.labels, :dynamic) or
+    Enum.any?([exception, :hook, :dynamic, :unavailable], &is_map_key(effects.labels, &1)) or
       Enum.any?(effects.latent, fn {{_, _, handled}, _} -> exception not in handled end)
   end
 

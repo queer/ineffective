@@ -61,11 +61,11 @@ defmodule Ineffective.Declaration do
   elsewhere. In the configuration, this is `handles: [in_transaction: ["Shop.Repo.transact/2"]]`.
   In Erlang, handled effects are the last element of the attribute.
 
-  Any effect but `:dynamic` can be handled. That it really is taken care of cannot be verified, so
-  this is as much a matter of trust as `:assume`.
+  Any effect can be handled, unless it stands for unknown ones, like `:dynamic`. That it really is
+  taken care of cannot be verified, so this is as much a matter of trust as `:assume`.
   """
 
-  alias Ineffective.{Beam, Effects, Policy, Trusted}
+  alias Ineffective.{Beam, Effects, Policy, Native}
 
   @type effects :: [atom]
   @type handled :: [atom]
@@ -77,7 +77,6 @@ defmodule Ineffective.Declaration do
     {Float, :to_charlist, 1} => {:erlang, :float_to_list, 2},
     {Float, :to_string, 1} => {:erlang, :float_to_binary, 2},
     {Kernel, :is_map_key, 2} => {:erlang, :is_map_key, 2},
-    {Kernel, :put_elem, 3} => {:erlang, :setelement, 3},
     {Map, :delete, 2} => {:maps, :remove, 2},
     {Map, :fetch, 2} => {:maps, :find, 2},
     {Map, :fetch!, 2} => {:erlang, :map_get, 2},
@@ -94,7 +93,13 @@ defmodule Ineffective.Declaration do
   }
 
   # Nothing is left of calls of these, so that effects declared for them would be lost.
-  @compiled_away [{Kernel, :elem, 2}, {:erlang, :element, 2}, {MapSet, :new, 0}]
+  @compiled_away [
+    {Kernel, :elem, 2},
+    {Kernel, :put_elem, 3},
+    {:erlang, :element, 2},
+    {:erlang, :setelement, 3},
+    {MapSet, :new, 0}
+  ]
 
   ## In code
 
@@ -162,7 +167,7 @@ defmodule Ineffective.Declaration do
     if :all in names,
       do: raise(ArgumentError, ":all stands for all effects and cannot be declared")
 
-    Enum.uniq(Trusted.labels() ++ names)
+    Enum.uniq(Native.labels() ++ names)
   end
 
   @doc """
@@ -177,7 +182,7 @@ defmodule Ineffective.Declaration do
     if not Keyword.keyword?(handles),
       do: raise(ArgumentError, "expected a keyword list of effects, got: #{inspect(handles)}")
 
-    Policy.effects!("the option :handles", Keyword.keys(handles), known -- [:dynamic])
+    Policy.effects!("the option :handles", Keyword.keys(handles), known -- Native.uncertain())
 
     declared =
       for({effect, id} <- functions!(beam, effects), do: {id, {[effect], []}}) ++
@@ -277,7 +282,7 @@ defmodule Ineffective.Declaration do
         {{name, arity}, effects, handled} when is_list(effects) and is_list(handled) ->
           source = Exception.format_mfa(module, name, arity)
           Policy.effects!(source, effects, known)
-          Policy.effects!(source, handled, known -- [:dynamic])
+          Policy.effects!(source, handled, known -- Native.uncertain())
 
         _ ->
           raise ArgumentError,

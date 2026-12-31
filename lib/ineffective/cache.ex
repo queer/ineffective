@@ -13,7 +13,7 @@ defmodule Ineffective.Cache do
 
   alias Ineffective.{Beam, Solver}
 
-  @version 2
+  @version 3
 
   @doc "Returns the summaries stored in a file that are still valid."
   @spec load(Path.t(), Beam.t(), [module], term) :: Solver.summaries()
@@ -81,7 +81,7 @@ defmodule Ineffective.Cache do
 
     :erlang.md5(
       :erlang.term_to_binary(
-        {@version, Enum.sort(files), configuration, Enum.sort(implementations)}
+        {@version, Enum.sort(files), beam.loaded, configuration, Enum.sort(implementations)}
       )
     )
   end
@@ -93,7 +93,11 @@ defmodule Ineffective.Cache do
     {file, size, mtime}
   end
 
-  defp module({:reach, {module, _, _}}), do: module
+  # `same_exporters?/3` takes care of these.
+  defp module({kind, _, _}) when kind in [:any_module, :any_struct], do: nil
+  defp module({:any_function, module, _}), do: module
+  defp module({:reach, key}), do: module(key)
+  defp module({:variant, {module, _, _}, _}), do: module
   defp module({module, _, _}), do: module
 
   # The given summaries and everything that depends on them.

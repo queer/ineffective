@@ -17,7 +17,7 @@ defmodule Ineffective.DeclarationTest do
     modules = compile("#{others}\ndefmodule Sample do\n#{code}\nend")
 
     %{{Sample, :run, 0} => effects} =
-      Ineffective.infer([{Sample, :run, 0}], [modules: modules] ++ options)
+      Ineffective.infer([{Sample, :run, 0}], options(modules, options))
 
     effects.labels |> Map.keys() |> Enum.sort()
   end
@@ -26,7 +26,7 @@ defmodule Ineffective.DeclarationTest do
     modules = compile(code)
 
     for violation <-
-          Ineffective.check(Keyword.keys(modules), rules, [modules: modules] ++ options),
+          Ineffective.check(Keyword.keys(modules), rules, options(modules, options)),
         do: {violation.function, violation.effect, violation.site}
   end
 
@@ -47,18 +47,18 @@ defmodule Ineffective.DeclarationTest do
             "(try do Billing.charge(1) rescue _ -> 1 catch _, _ -> 1 end)",
             "Map.get(%{a: &Billing.charge/1}, :a).(1)"
           ] do
-        assert infer("def run, do: #{call}", @billing) == [:billing], call
+        assert without_raise(infer("def run, do: #{call}", @billing)) == [:billing], call
       end
 
       assert :billing in infer("def run, do: spawn(fn -> Billing.charge(1) end)", @billing)
-      assert :billing in infer("def run, do: Task.async(Billing, :charge, [1])", @billing)
+      assert :billing in infer("def run, do: Task.start(Billing, :charge, [1])", @billing)
     end
 
     test "add to those that are inferred" do
       code = """
       use Ineffective
       @effect [:billing, :audit]
-      def run, do: IO.puts(1)
+      def run, do: :erlang.display(1)
       """
 
       assert infer(code) == [:audit, :billing, :io]
@@ -225,10 +225,10 @@ defmodule Ineffective.DeclarationTest do
 
     test "add to those of built-in, inlined and assumed functions" do
       for {pattern, call, expected} <- [
-            {"IO.puts/1", "IO.puts(1)", [:custom, :io]},
+            {":erlang.display/1", ":erlang.display(1)", [:custom, :io]},
             {":ets.lookup/2", ":ets.lookup(:a, 1)", [:custom, :state]},
             {"Enum.sort/1", "Enum.sort([1])", [:custom]},
-            {"Enum.map/2", "Enum.map([1], &IO.puts/1)", [:custom, :io]},
+            {"Enum.map/2", "Enum.map([1], &:erlang.display/1)", [:custom, :io]},
             {"String.Chars.to_string/1", "to_string(1.0)", [:custom]},
             {"Kernel.send/2", "send(self(), 1)", [:custom, :message, :process]},
             {"System.monotonic_time/0", "System.monotonic_time()", [:custom, :time]},
@@ -250,7 +250,6 @@ defmodule Ineffective.DeclarationTest do
             {"Float.to_charlist/1", "Float.to_charlist(x)"},
             {"Float.to_string/1", "Float.to_string(x)"},
             {"Kernel.is_map_key/2", "is_map_key(x, 1)"},
-            {"Kernel.put_elem/3", "put_elem(x, 0, 2)"},
             {"Map.delete/2", "Map.delete(x, 1)"},
             {"Map.fetch/2", "Map.fetch(x, 1)"},
             {"Map.fetch!/2", "Map.fetch!(x, :a)"},
@@ -278,13 +277,10 @@ defmodule Ineffective.DeclarationTest do
       {:ok, stripped} = :beam_lib.strip(binary) |> then(fn {:ok, {_, b}} -> {:ok, b} end)
       sample = compile("defmodule Sample do\ndef run, do: Native.hash(1)\nend")
 
-      %{{Sample, :run, 0} => effects} =
-        Ineffective.infer([{Sample, :run, 0}],
-          modules: [{module, stripped} | sample],
-          effects: [custom: ["Native"]]
-        )
+      options = options([{module, stripped} | sample], effects: [custom: ["Native"]])
+      %{{Sample, :run, 0} => effects} = Ineffective.infer([{Sample, :run, 0}], options)
 
-      assert effects.labels |> Map.keys() |> Enum.sort() == [:custom, :dynamic]
+      assert effects.labels |> Map.keys() |> Enum.sort() == [:custom, :unavailable]
     end
 
     test "are available for assumptions" do
@@ -302,6 +298,7 @@ defmodule Ineffective.DeclarationTest do
             [effects: [billing: ["Billing.charge/2"]]],
             [effects: [billing: ["Bling.*"]]],
             [effects: [billing: ["Kernel.elem/2"]]],
+            [effects: [billing: ["Kernel.put_elem/3"]]],
             [effects: [billing: ["MapSet"]]],
             [effects: [all: ["Billing"]]],
             [handles: [billing: ["Billing"]]],
@@ -319,7 +316,7 @@ defmodule Ineffective.DeclarationTest do
       use Ineffective
 
       @effect :in_transaction
-      def lock(x), do: IO.puts(x)
+      def lock(x), do: :erlang.display(x)
 
       @handles :in_transaction
       def transaction(fun), do: fun.()
@@ -366,7 +363,10 @@ defmodule Ineffective.DeclarationTest do
 
     test "leave unknown code unknown" do
       code = "def run, do: Repo.transaction(Process.get(:a))"
-      assert infer(code, @repo) == [:dynamic, :state]
+      assert infer(code, @repo) == [:hook, :state]
+
+      code = "def run, do: Repo.transaction(&Missing.go/0)"
+      assert infer(code, @repo) == [:unavailable]
     end
 
     test "can be declared in the configuration" do
@@ -378,7 +378,7 @@ defmodule Ineffective.DeclarationTest do
     test "are part of the signature" do
       modules = compile(@repo)
       id = {Repo, :transaction, 1}
-      %{^id => effects} = Ineffective.infer([id], modules: modules)
+      %{^id => effects} = Ineffective.infer([id], options(modules))
 
       assert Ineffective.Report.signature(id, effects) =~
                "calling argument 1, except for :in_transaction"
@@ -408,18 +408,23 @@ defmodule Ineffective.DeclarationTest do
       assert check(@shop, rules, options) == [call]
     end
 
-    test "also deny :dynamic then" do
-      code = "defmodule Shop.Cart do\ndef pay, do: Process.get(:a).()\nend"
+    test "also deny what is not known then" do
+      for {call, effect} <- [
+            {"apply(:ets.first(:a), :ets.first(:a), [1])", :dynamic},
+            {"Missing.go()", :unavailable}
+          ] do
+        code = "defmodule Shop.Cart do\ndef pay, do: #{call}\nend"
 
-      assert [{_, :dynamic, _}] =
-               check(code, [{"Shop.*", deny: [:billing]}], effects: [billing: []])
+        assert [{_, ^effect, _}] =
+                 check(code, [{"Shop.*", deny: [:billing]}], effects: [billing: []])
+      end
     end
 
     test "deny effects which are not listed with :all" do
-      others = Ineffective.Trusted.labels()
-      code = "defmodule Shop.Cart do\ndef pay, do: Process.get(:a).()\nend"
-      rules = [{"Shop.*", deny: :all, allow: others -- [:dynamic]}]
-      assert [{_, :dynamic, _}] = check(code, rules)
+      others = Ineffective.Native.labels()
+      code = "defmodule Shop.Cart do\ndef pay, do: Missing.go()\nend"
+      rules = [{"Shop.*", deny: :all, allow: others -- Ineffective.Native.uncertain()}]
+      assert [{_, :unavailable, _}] = check(code, rules)
     end
 
     test "raise for unknown effects in rules and code" do
@@ -434,7 +439,7 @@ defmodule Ineffective.DeclarationTest do
 
     test "violations are explained" do
       modules = compile(@shop)
-      options = [modules: modules, effects: [billing: []]]
+      options = options(modules, effects: [billing: []])
       [violation] = Ineffective.check([Shop.Cart], [{"Shop.*", deny: [:billing]}], options)
       text = Ineffective.Report.explain(violation.function, violation.origin)
       assert text =~ "Shop.Cart.pay/1 calls Billing.charge/1 (sample.ex:10)"

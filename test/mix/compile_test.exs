@@ -26,7 +26,7 @@ defmodule Mix.Tasks.Compile.IneffectiveTest do
 
     write(dir, "lib/fixture.ex", """
     defmodule Fixture do
-      def run, do: IO.puts(Fixture.Core.double(1))
+      def run, do: :erlang.display(Fixture.Core.double(1))
     end
     """)
 
@@ -53,7 +53,7 @@ defmodule Mix.Tasks.Compile.IneffectiveTest do
         x * 2
       end
 
-      defp log(x), do: IO.puts(x)
+      defp log(x), do: :erlang.display(x)
     end
     """)
 
@@ -72,7 +72,7 @@ defmodule Mix.Tasks.Compile.IneffectiveTest do
 
     assert {output, 0} = mix(dir, ["ineffective", "--explain", "Fixture.*"])
     assert output =~ "Fixture.run/0\n  effects: :io"
-    assert output =~ "Fixture.Core.log/1 calls IO.puts/1 (lib/core.ex:7)"
+    assert output =~ "Fixture.Core.log/1 calls :erlang.display/1 (lib/core.ex:7)"
   end
 
   test "denies effects declared by the project", %{tmp_dir: dir} do

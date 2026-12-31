@@ -2,8 +2,10 @@ defmodule Ineffective.Primitive do
   @moduledoc """
   Built-in functions with a precise abstract implementation.
 
-  The functions here pass on parts of their arguments, or call them. For other built-in functions
-  the general treatment of `Ineffective.Trusted` functions is sufficient.
+  The functions here pass on parts of their arguments, or call them. For other built-in functions,
+  what `Ineffective.Native` tells about them is sufficient.
+
+  All of them are implemented by the VM, but for two helpers the Elixir compiler inserts for `x.y`.
   """
 
   alias Ineffective.{Beam, Call, Effects, Value}
@@ -13,8 +15,6 @@ defmodule Ineffective.Primitive do
     {:erlang, :append, 2},
     {:erlang, :--, 2},
     {:erlang, :subtract, 2},
-    {:erlang, :max, 2},
-    {:erlang, :min, 2},
     {:erlang, :append_element, 2},
     {:erlang, :delete_element, 2},
     {:erlang, :insert_element, 3},
@@ -27,28 +27,20 @@ defmodule Ineffective.Primitive do
     {:erlang, :make_fun, 3},
     {:erlang, :get_module_info, 1},
     {:erlang, :get_module_info, 2},
-    {:lists, :keysort, 2},
-    {:lists, :reverse, 1},
     {:lists, :reverse, 2},
-    {:lists, :sort, 1},
-    {:lists, :subtract, 2},
-    {:lists, :ukeysort, 2},
-    {:lists, :usort, 1},
     {:lists, :keyfind, 3},
     {:maps, :find, 2},
     {:maps, :from_keys, 2},
     {:maps, :from_list, 1},
     {:maps, :get, 2},
-    {:maps, :iterator, 1},
     {:maps, :keys, 1},
     {:maps, :merge, 2},
-    {:maps, :next, 1},
     {:maps, :put, 3},
     {:maps, :remove, 2},
     {:maps, :take, 2},
-    {:maps, :to_list, 1},
     {:maps, :update, 3},
-    {:maps, :values, 1}
+    {:maps, :values, 1},
+    {:erts_internal, :map_next, 3}
   ]
 
   @effectful [
@@ -60,22 +52,11 @@ defmodule Ineffective.Primitive do
     {:erlang, :exit, 1},
     {:erlang, :raise, 3},
     {:erlang, :throw, 1},
-    {:lists, :sort, 2},
-    {:lists, :usort, 2},
-    {:maps, :fold, 3},
-    {:maps, :iterator, 2},
-    {Enum, :sort, 1},
-    {Enum, :sort, 2},
-    {Supervisor, :init_child, 1},
-    {Supervisor, :child_spec, 2},
-    {Kernel, :struct, 2},
-    {Kernel, :struct!, 2},
     # Reads a field written as `x.y`, for which `x` may also be a module.
-    {:elixir_erl_pass, :no_parens_remote, 2}
+    {:elixir_erl_pass, :no_parens_remote, 2},
+    # Returns the value of a field written as `x.y()`.
+    {:elixir_erl_pass, :parens_map_field, 2}
   ]
-
-  @child_fields [:id, :start, :restart, :shutdown, :type, :modules, :significant]
-  @orders [{:atom, :asc}, {:atom, :desc}]
 
   @primitives MapSet.new(@pure ++ @effectful)
 
@@ -96,92 +77,19 @@ defmodule Ineffective.Primitive do
     end)
   end
 
-  def call(state, {:erlang, :error, _} = id, [reason | _]),
-    do: failure(state, id, raised(Value.atom(:error), reason))
+  # An error which refers to the arguments of the current function means that they are not accepted.
+  # It is the same as if no clause had matched.
+  def call(state, {:erlang, :error, arity} = id, [reason | args]) do
+    if arity == 1 or match?([none | _] when is_map_key(none, {:atom, :none}), args),
+      do: failure(state, id, raised(Value.atom(:error), reason)),
+      else: failure(state, id, [])
+  end
 
   def call(state, {:erlang, :exit, 1} = id, _args), do: failure(state, id, [:exit])
   def call(state, {:erlang, :throw, 1} = id, _args), do: failure(state, id, [:throw])
 
   def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
     do: failure(state, id, raised(class, reason))
-
-  def call(state, {:lists, name, 2}, [compare, list]) when name in [:sort, :usort] do
-    element = Value.elements(list)
-    {effects, _value, state} = Call.run(state, :apply, [compare, element, element])
-    {effects, pure(:lists, name, [list]), state}
-  end
-
-  # Its own merge sort for whatever is not a list is too complex to keep track of the elements.
-  def call(state, {Enum, :sort, _}, [enumerable | sorter]) do
-    {effects, list, state} = Call.invoke(state, {Enum, :to_list, 1}, [enumerable])
-    element = Value.elements(list)
-
-    # A function, a module, or `{:asc | :desc, module}`.
-    sorter = Value.join(sorter)
-    module = sorter |> Value.join(Value.project(sorter, {:elem, 1})) |> Map.drop(@orders)
-
-    {function_effects, _value, state} = Call.run(state, :apply, [sorter, element, element])
-
-    {module_effects, _value, state} =
-      Call.run(state, {:remote, :compare}, [module, element, element])
-
-    effects = effects |> Effects.join(function_effects) |> Effects.join(module_effects)
-    {effects, some(list), state}
-  end
-
-  # The order is an atom, or a function comparing two keys.
-  def call(state, {:maps, :iterator, 2}, [map, order]) do
-    key = Value.elements(pure(:maps, :keys, [map]))
-    compare = Map.reject(order, &match?({{:atom, _}, _}, &1))
-    {effects, _value, state} = Call.run(state, :apply, [compare, key, key])
-    {effects, pure(:maps, :iterator, [map]), state}
-  end
-
-  # Its loop over an iterator is too complex to keep track of the accumulator. `Enum.reduce/3` calls
-  # this for maps, so its result would be unknown even for lists.
-  def call(state, {:maps, :fold, 3}, [fun, acc, map]) do
-    pair = [map, pure(:maps, :to_list, [map])] |> Value.join() |> Value.elements()
-    [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
-
-    Call.fold(state, acc, &Call.run(&2, :apply, [fun, key, value, &1]))
-  end
-
-  # Private, and used wherever Elixir accepts a child of a supervisor: a module, a module with an
-  # argument, or a specification. It calls itself for a module, which would be too complex.
-  def call(state, {Supervisor, :init_child, 1}, [child]) do
-    [module, arg] = for index <- 0..1, do: Value.project(child, {:elem, index})
-    {effects, spec, state} = Call.run(state, {:remote, :child_spec}, [module, arg])
-
-    {more_effects, default, state} =
-      Call.run(state, {:remote, :child_spec}, [child, Value.items([])])
-
-    specified =
-      Map.reject(child, &(match?({{:atom, _}, _}, &1) or match?({{:tuple, 2, _}, _}, &1)))
-
-    {Effects.join(effects, more_effects), Value.join([spec, default, specified]), state}
-  end
-
-  # Folds over the overrides, so that every field could have the value of any other.
-  def call(state, {Supervisor, :child_spec, 2} = id, [child, overrides]) do
-    {effects, spec, state} = Call.invoke(state, {Supervisor, :init_child, 1}, [child])
-
-    {spec, valid?} =
-      Enum.reduce(Value.elements(overrides), {spec, true}, fn override, {spec, valid?} ->
-        override = Map.new([override])
-        value = Value.project(override, {:elem, 1})
-
-        case Map.keys(Value.project(override, {:elem, 0})) do
-          [{:atom, key}] when key in @child_fields ->
-            {Value.join(spec, Value.put_key(spec, {:key, key}, value)), valid?}
-
-          _ ->
-            {Value.join(spec, Value.put_key(spec, :any, value)), false}
-        end
-      end)
-
-    invalid = if valid?, do: [], else: [{:raise, ArgumentError}]
-    {Effects.join(effects, Call.labels(invalid, id)), spec, state}
-  end
 
   # `module.function` without parentheses is deprecated for modules in variables. It is supported
   # if the module is known, but not reported as unknown otherwise: any access to a field would be.
@@ -191,22 +99,8 @@ defmodule Ineffective.Primitive do
     {effects, Value.tuple([Value.atom(:ok), value]), state}
   end
 
-  # The implementation in `Kernel` accepts modules and structs, and calls itself with the latter.
-  def call(state, {Kernel, _, 2}, [module_or_struct, fields]) do
-    {atoms, structs} = Map.split_with(module_or_struct, &match?({{:atom, _}, _}, &1))
-    {effects, new, state} = Call.run(state, {:remote, :__struct__}, [atoms])
-    {unknown_effects, unknown, state} = unknown_struct(state, structs)
-
-    value =
-      [new, unknown, structs]
-      |> Value.join()
-      |> Value.put_key(:any, Value.join(Value.elements(fields), Value.project(fields, :any)))
-
-    {Effects.join(effects, unknown_effects), value, state}
-  end
-
-  defp unknown_struct(state, value),
-    do: Call.run(state, {:remote, :__struct__}, [Map.reject(value, &match?({:map, _}, &1))])
+  def call(state, {:elixir_erl_pass, :parens_map_field, 2}, [_name, value]),
+    do: {Effects.none(), value, state}
 
   defp module?(state, {{:atom, atom}, _}), do: Beam.exists?(state.beam, atom)
 
@@ -283,8 +177,6 @@ defmodule Ineffective.Primitive do
        when module in [:erlang, :lists] and name in [:--, :subtract],
        do: some(left)
 
-  defp pure(:erlang, name, args) when name in [:max, :min], do: Value.join(args)
-
   defp pure(:erlang, :append_element, [tuple, new]),
     do: map_tuple(tuple, new, &Value.tuple(&1 ++ [new]))
 
@@ -317,19 +209,16 @@ defmodule Ineffective.Primitive do
     end)
   end
 
+  # With a name or arity which is not written out.
   defp pure(:erlang, :make_fun, [module, name, _arity]) do
-    # Only written as `&module.name/arity` with a variable, or in Erlang.
     if module == Value.none() or name == Value.none(),
       do: Value.none(),
-      else: Value.opaque([:dynamic])
+      else: Value.opaque([:function])
   end
 
   defp pure(:erlang, :get_module_info, _args), do: Value.opaque([:dynamic])
 
   defp pure(:erlang, :map_get, [key, map]), do: get(map, key)
-  defp pure(:lists, :reverse, [list]), do: reverse(list)
-  defp pure(:lists, name, [list]) when name in [:sort, :usort], do: some(list)
-  defp pure(:lists, name, [_index, list]) when name in [:keysort, :ukeysort], do: some(list)
 
   defp pure(:maps, :from_keys, [keys, value]),
     do: Value.map(%{}, Value.join(Value.elements(keys), value))
@@ -380,15 +269,18 @@ defmodule Ineffective.Primitive do
 
   defp pure(:maps, :keys, [map]), do: Value.list(keys(map))
   defp pure(:maps, :values, [map]), do: Value.list(values(map))
-  defp pure(:maps, :to_list, [map]), do: Value.list(Value.tuple([keys(map), values(map)]))
 
-  # An iterator is represented by the list of its pairs.
-  defp pure(:maps, :iterator, [map]), do: pure(:maps, :to_list, [map])
+  # An iterator is `:none`, `[position | map]` or the next pair together with another iterator.
+  # Instead of `:iterator`, this accepts a list which all remaining pairs are added to.
+  defp pure(:erts_internal, :map_next, [_position, map, kind]) do
+    pair = [keys(map), values(map)]
+    {iterator, acc} = Map.split(kind, [{:atom, :iterator}])
+    next = Value.join(Value.cons(Value.kind(:integer), map), Value.atom(:none))
 
-  defp pure(:maps, :next, [iterator]) do
-    pair = Value.elements(iterator)
-    [key, value] = for index <- 0..1, do: Value.project(pair, {:elem, index})
-    Value.join(Value.tuple([key, value, iterator]), Value.atom(:none))
+    Value.join(
+      if(iterator == %{}, do: Value.none(), else: Value.tuple(pair ++ [next])),
+      if(acc == %{}, do: Value.none(), else: Value.join(acc, Value.list(Value.tuple(pair))))
+    )
   end
 
   defp pure(:maps, :from_list, [list]) do

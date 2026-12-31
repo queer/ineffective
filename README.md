@@ -12,6 +12,13 @@ def project do
       rules: [
         {"Shop.Pricing", deny: :all, allow: [:raise, :state]},
         {"Shop.Catalog.*", deny: [:net, :fs]}
+      ],
+      # Recommended, see "Boundaries" below.
+      assume: [
+        {":file", [:fs]},
+        {"IO.warn/1", []},
+        {"IO.warn/2", []},
+        {"Kernel.inspect/2", []}
       ]
     ],
     deps: [{:ineffective, github: "queer/ineffective", runtime: false}]
@@ -34,7 +41,7 @@ To see effects without a policy:
 ```
 $ mix ineffective Enum.map/2
 Enum.map/2
-  effects: none
+  effects: :raise
   and those of:
     - Enumerable.reduce for argument 1
     - calling argument 2
@@ -46,23 +53,27 @@ $ mix ineffective --explain "Shop.*"
 
 | Effect | Meaning |
 | --- | --- |
-| `:io` | console, IO devices, logging |
+| `:io` | console, group leader |
 | `:fs` | file system |
 | `:net` | network, other nodes |
 | `:os` | environment variables, external programs, halting the VM |
 | `:process` | starting, linking, monitoring, naming or inspecting processes |
 | `:message` | sending, receiving or waiting for messages |
-| `:state` | ETS, process dictionary, application environment, ... |
-| `:time` | clocks, sleeping |
+| `:state` | ETS, process dictionary, persistent terms, ... |
+| `:time` | clocks |
 | `:random` | randomness, unique references |
-| `:code` | loading or evaluating code |
-| `:telemetry` | running handlers of `:telemetry` events, whatever these do |
+| `:code` | loading code |
 | `:raise`, `:throw`, `:exit` | exceptions raised on purpose and not caught |
-| `:dynamic` | cannot be determined |
+| `:hook` | calls a function found in a message or in mutable state, which is an effect of whoever sent or stored it |
+| `:native` | runs native code which is not part of Erlang |
+| `:unavailable` | calls code which is not there, such as an optional dependency, or has no debug info |
+| `:dynamic` | calls a function which cannot be determined |
+
+The last three stand for effects which are not known. They are denied wherever any effect is denied,
+unless a rule lists them. A rule for `:dynamic` also covers the other two.
 
 Rules match a module, a namespace (`"Shop.*"`), a function (`"Shop.Clock.now/0"`) or everything
-(`"*"`). The most specific rule that mentions an effect decides. `:dynamic` is denied wherever any
-effect is denied, unless a rule lists it. See `Ineffective.Policy`.
+(`"*"`). The most specific rule that mentions an effect decides. See `Ineffective.Policy`.
 
 ## Effects of your own
 
@@ -116,86 +127,102 @@ the library has to be there in every environment the project is compiled in. See
 
 ## What is followed
 
+Only native functions are listed in a table, `Ineffective.Native`: they have no code to look at, and
+everything else is made of them. All other effects are inferred from code. Nothing is known in
+advance about any library, including Elixir and OTP, except for what the compiler inserts for `x.y`.
+A `GenServer` is code that spawns, sends and receives.
+
 - Calls through any number of functions, modules, dependencies, Elixir and OTP.
 - Functions passed as arguments, captured, returned, or stored in data. `Enum.map/2` has the effects
   of the function it is given, separately for every caller.
 - Modules in variables, arguments, attributes and structs, `apply/3`, and `apply(Known, name, args)`
   with an unknown name.
-- Supervisors: starting one has the effects of starting its children, if these are written in the
-  code.
+- Calls to a module which is not known, as in `module.run(x)`: it can be any module of the project
+  and its runtime dependencies which has such a function.
+- Functions and modules given to a process when it is started or sent a message. The callbacks of a
+  `GenServer` count where it is started.
 - Protocols: the implementation for a known type, otherwise all that could be meant.
 - `try`, `catch`, `rescue`: a caught exception is no effect. `rescue KeyError` only catches what is
   known to be a `KeyError`.
 - Patterns and guards, as far as the values they test are known.
-- Functions run by tasks, agents, and new processes, and callbacks of a `GenServer` being started.
 
 An effect that depends on an argument of a public function is part of its signature, but no
 violation. It counts where the function is called with an argument that has the effect.
 
 ## Boundaries
 
-`assume` sets the effects of modules or functions instead of inferring them. This is needed for
-native code, and useful for libraries which decide at run time what to call. With Ecto and Phoenix:
+As nothing is known in advance, common functions have the effects of everything they could do.
+`inspect/2` runs any implementation of `Inspect`. Writing to a log may run any handler. File
+functions send a message to a process which does the work. This is true, but rarely what a rule is
+about: without assumptions, a function that writes a file has almost all effects. `assume` sets the
+effects of functions or modules instead of inferring them:
 
 ```elixir
 ineffective: [
   rules: [...],
   assume: [
-    {"Shop.Repo", [:net, :raise]},
-    # The adapter, schema and type modules are only known at run time.
-    {"Ecto.Queryable", []},
-    {"Ecto.Changeset", [:raise]},
-    # Event handlers are attached at run time.
-    {":telemetry", []}
+    {"Kernel.inspect/2", []},
+    {"IO.warn/1", []},
+    {"IO.warn/2", []},
+    {"IO.warn_once/3", []},
+    {":logger", [:io]},
+    # Only used for debugging processes.
+    {":sys", []},
+    # Without this, some functions of `File` only have effects such as `:message`.
+    {":file", [:fs]},
+    # Deprecated parts of Elixir call these modules, which do not exist.
+    {":HashDict", []},
+    {":HashSet", []},
+    # A library which decides at run time what to call.
+    {"Shop.Repo", [:net, :raise]}
   ]
 ]
 ```
 
-Assumed functions are taken not to call functions they are given.
+This list is a good start. It also makes inference a lot faster. Assumed functions are taken not to
+call functions they are given.
 
 ## Limits
 
 A result is wrong if one of these does not hold:
 
-- The table of built-in functions in `Ineffective.Trusted` and the typespecs of Elixir and OTP are
-  correct. Typespecs of other code are not used.
-- Data that comes from messages, ETS and the like is a plain collection where it is enumerated, and
-  does not contain functions or modules to call. Calling such a value directly is `:dynamic`.
-- Declarations are right: a function has the effects declared for it, and takes care of those it
-  `@handles`.
-- `inspect/2`, exception messages and callbacks of exceptions are pure, and so are calendars,
-  `Access` implementations and registries in `{:via, module, name}` which are not known.
-- `GenServer.call/2` and similar only have the effects of talking to a process, such as `:message`.
-  What the server does in response is not attributed to the caller.
-- Handlers of `:telemetry` events are attached at run time. Emitting an event has the effect
-  `:telemetry`, which does not include what they do.
-- A function like `__schema__/1`, called on an unknown module, belongs to one of the modules that are
-  there when checking.
+- The table of native functions is right, and so are typespecs. These are only used where nothing else
+  is known about a value, such as the result of a native function or a part of a message.
+- All code is there when checking. A module or an implementation of a protocol which is added later
+  may do anything.
+- Declarations and assumptions are right: a function has the effects declared for it, and takes care
+  of those it `@handles`.
+- A map with a key `__struct__` is a struct.
+- `x.y` reads a field unless `x` is known to be a module. Calling a function like this, without
+  parentheses, is deprecated.
 - A handler does not pass `:erlang.raise/3` either what it caught or some unknown exception. The type
   of the latter is missed, which matters if an outer `rescue` selects by type.
 
+Messages and state separate those who write from those who read:
+
+- Sending or storing a function has the effects of that function, as somebody may call it. Calling a
+  function found that way is only a `:hook`.
+- What a process does in response to a message is not attributed to the sender. `GenServer.call/2`
+  only has the effects of talking to a process, such as `:message`.
+- A module, name and arguments in a message are plain data, so calling them is `:dynamic`. This is how
+  supervisors start children and how tasks and agents run functions, which makes starting these
+  `:dynamic` as well.
+
 Also:
 
-- Failures any expression can have are not tracked, such as a failed match, or an error raised by
-  Elixir and OTP for an invalid argument. Their functions ending in `!` do have the effect `:raise`.
-- `File.stream!/1` and `IO.stream/0` have their effects where the stream is created.
+- Failures any expression can have are not tracked, such as a failed match. Those raised by code are,
+  so many functions of the standard library have the effect `:raise`.
 - Macros are not checked, but the code they generate is.
-- Modules compiled without debug info are `:dynamic`. Mix includes it by default.
+- Modules compiled without debug info are `:unavailable`. Mix includes it by default.
 
 ## Cost
 
 Only functions with a rule that denies something are analysed, together with all they call. Results
 for dependencies are kept in `_build` until one of them changes.
 
-A small Phoenix and Ecto application with the assumptions above takes about 2 seconds after a
-change, and less than one if nothing has changed. Without assumptions, following `Repo.all/1` into
-Ecto's query planner takes minutes the first time.
-
-All public functions of Phoenix, LiveView, Plug, Ecto with its adapters, Oban, Req and the libraries
-they use have been analysed without assumptions: 27 applications with about 6,200 functions. Most
-take seconds, the ones calling Ecto's or Finch's internals up to four minutes. 26% of the functions
-are `:dynamic`, mainly because of functions and modules kept in processes or ETS, adapters and types
-chosen at run time, native code and macro helpers.
+How long this takes the first time depends on what is reached: from a second for plain data
+structures to several minutes for everything which starts processes or sockets. Assumptions for
+functions at the boundary, like those above, are the best way to reduce it.
 
 ## Development
 

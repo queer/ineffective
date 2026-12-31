@@ -7,15 +7,32 @@ defmodule Ineffective.Eval do
   effects of all calls.
   """
 
-  alias Ineffective.{Beam, Call, Effects, Guard, Primitive, Trusted, Value}
+  alias Ineffective.{Call, Effects, Guard, Primitive, Value}
 
-  @doc "Computes the summary of a function, given the summaries in `call_state`."
-  @spec summary(Call.t(), Ineffective.Core.function_ir()) :: Call.outcome()
-  def summary(call_state, %{params: params, body: body}) do
-    env = params |> Enum.with_index(fn name, index -> {name, Value.param(index)} end) |> Map.new()
+  @doc """
+  Computes the summary of a function, given the summaries in `call_state`.
+
+  `selection` tells the values or types of some parameters, by index.
+  """
+  @spec summary(Call.t(), Ineffective.Core.function_ir(), Call.selection()) :: Call.outcome()
+  def summary(call_state, %{params: params, body: body}, selection \\ %{}) do
+    env =
+      for {name, index} <- Enum.with_index(params),
+          into: %{},
+          do: {name, parameter(index, selection[index])}
+
     {value, state} = eval(body, env, %{call: call_state, effects: Effects.none()})
     {Effects.release_rethrown(state.effects), value, state.call}
   end
+
+  defp parameter(index, nil), do: Value.param(index)
+  defp parameter(_index, {:atom, atom}), do: Value.atom(atom)
+
+  defp parameter(index, {:type, type}) when type in [:atom, :fun, :list, :map, :tuple],
+    do: Value.project(Value.param(index), {:type, type})
+
+  # There is nothing else to know about other types.
+  defp parameter(_index, {:type, type}), do: Value.kind(type)
 
   defp eval({:value, value}, _env, state), do: {value, state}
   defp eval({:var, name}, env, state), do: {Map.fetch!(env, name), state}
@@ -92,6 +109,18 @@ defmodule Ineffective.Eval do
     {Value.project(value, {:elem, index}), state}
   end
 
+  defp eval({:put_element, index, size, tuple, new}, env, state) do
+    {tuple, state} = eval(tuple, env, state)
+    {new, state} = eval(new, env, state)
+    {Value.put_element(tuple, index, size, new), state}
+  end
+
+  defp eval({:apply, site, {:fun, id, []}, args}, env, state) do
+    literals = literals(args)
+    {args, state} = eval_all(args, env, state)
+    outcome(state, site, Call.invoke(state.call, id, args, literals))
+  end
+
   defp eval({:apply, site, fun, args}, env, state) do
     {fun, state} = eval(fun, env, state)
     {args, state} = eval_all(args, env, state)
@@ -101,34 +130,22 @@ defmodule Ineffective.Eval do
   defp eval({:call, site, ir, name, args}, env, state) do
     {module, state} = eval(ir, env, state)
     {name, state} = eval(name, env, state)
+    literals = literals(args)
     {args, state} = eval_all(args, env, state)
 
     case {Map.keys(module), Map.keys(name)} do
       {[{:atom, module}], [{:atom, name}]} ->
         cond do
-          Trusted.deprecation_warning?(module, name) and standard?(state) ->
-            {Value.atom(:ok), state}
-
           # Written out, unlike an atom that got here as data.
           match?({:value, _}, ir) ->
-            state |> outcome(site, Call.remote(state.call, module, name, args))
+            state |> outcome(site, Call.remote(state.call, module, name, args, literals))
 
           true ->
             run(state, site, {:remote, name}, [Value.atom(module) | args])
         end
 
-      # `Enumerable` functions may return `{:error, __MODULE__}` to make `Enum` call this module.
-      {_, [{:atom, :reduce}]} when state.call.module == Enum ->
-        run(state, site, {:dispatch, Enumerable, :reduce}, args)
-
       {_, [{:atom, name}]} ->
-        # `raise module, message` calls `module.exception(message)`.
-        pure? =
-          match?({:exception, [_]}, {name, args}) or
-            Trusted.assumes_pure_callbacks?(state.call.module)
-
-        kind = if pure?, do: :callback, else: :remote
-        run(state, site, {kind, name}, [module | args])
+        run(state, site, {:remote, name}, [module | args])
 
       _ ->
         run(state, site, :apply_mfa, [module, name, Value.items(args)])
@@ -175,7 +192,12 @@ defmodule Ineffective.Eval do
     {Value.join(value, Value.opaque([:dynamic])), state}
   end
 
-  defp standard?(%{call: call}), do: Beam.standard?(call.beam, call.module)
+  defp literals(args) do
+    for {{:value, value}, index} <- Enum.with_index(args),
+        [{:atom, atom}] <- [Map.keys(value)],
+        into: %{},
+        do: {index, atom}
+  end
 
   defp eval_all(exprs, env, state), do: Enum.map_reduce(exprs, state, &eval(&1, env, &2))
 
@@ -234,6 +256,7 @@ defmodule Ineffective.Eval do
 
     {value, effects, state} = isolated(handler, env, state)
     {rethrown?, effects} = Effects.pop_label(effects, {:rethrow, reason_name})
+
     {value, effects, rethrown?, state}
   end
 
@@ -252,7 +275,8 @@ defmodule Ineffective.Eval do
   defp primop(state, site, :raw_raise, [class, reason, _stacktrace]),
     do: {Value.none(), add_labels(state, site, Primitive.raised(class, reason), :reraise)}
 
-  defp primop(state, _site, :build_stacktrace, _args), do: {Value.opaque([:atom]), state}
+  # A stacktrace mentions modules and functions, but only to describe what was called.
+  defp primop(state, _site, :build_stacktrace, _args), do: {Value.kind(:data), state}
 
   defp primop(state, site, :recv_peek_message, _args) do
     state = add_labels(state, site, [:message], :receive)
@@ -267,7 +291,6 @@ defmodule Ineffective.Eval do
 
   defp primop(state, _site, :bs_init_writable, _args), do: {Value.kind(:bitstring), state}
 
-  # For example, `nif_start` marks the start of a function that is replaced by native code.
   defp primop(state, site, name, _args),
     do: {Value.opaque([:dynamic]), add_labels(state, site, [:dynamic], {:unknown, name})}
 
@@ -328,7 +351,7 @@ defmodule Ineffective.Eval do
   defp match({:var, name}, subject, env), do: {:yes, Map.put(env, name, subject)}
 
   defp match({:alias, name, pattern}, subject, env),
-    do: match(pattern, subject, Map.put(env, name, subject))
+    do: match(pattern, subject, Map.put(env, name, matched(pattern, subject)))
 
   defp match({:const, atom}, subject, env) when is_atom(atom),
     do: match_alternatives(subject, env, &(&1 == {:atom, atom}), &(&1 == {:kind, :atom}))
@@ -349,11 +372,18 @@ defmodule Ineffective.Eval do
   defp match({:tuple, patterns}, subject, env) do
     size = length(patterns)
 
+    tag =
+      with [{:const, atom} | _] when is_atom(atom) <- patterns,
+           do: {:atom, atom},
+           else: (_ -> :none)
+
     {others, matching} = Map.split_with(subject, fn {key, _} -> other_tag?(key, patterns) end)
 
     with {certainty, env} <-
            match_alternatives(matching, env, &match?({:tuple, ^size, _}, &1), fn _ -> false end) do
-      elements = for index <- 0..(size - 1)//1, do: Value.project(matching, {:elem, index})
+      elements =
+        for index <- 0..(size - 1)//1, do: Value.project(matching, {:elem, index, size, tag})
+
       certainty = if others == %{}, do: certainty, else: :maybe
       match_parts(patterns, elements, env, certainty)
     end
@@ -406,6 +436,12 @@ defmodule Ineffective.Eval do
     part = Value.widen(subject)
     {:maybe, Enum.into(names, env, &{&1, part})}
   end
+
+  # The part of a value which has the type of a pattern.
+  defp matched({:tuple, _}, subject), do: Value.project(subject, {:type, :tuple})
+  defp matched({:cons, _, _}, subject), do: Value.project(subject, {:type, :list})
+  defp matched({:map, _}, subject), do: Value.project(subject, {:type, :map})
+  defp matched(_pattern, subject), do: subject
 
   defp other_tag?({:tuple, _size, {:atom, tag}}, [{:const, atom} | _]), do: tag != atom
   defp other_tag?(_key, _patterns), do: false

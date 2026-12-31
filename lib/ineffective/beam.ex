@@ -8,14 +8,31 @@ defmodule Ineffective.Beam do
 
   alias Ineffective.Core
 
-  @enforce_keys [:table, :index, :standard]
-  defstruct [:table, :index, :standard]
+  # `loaded` are the directories of modules which may be used when the code runs.
+  @enforce_keys [:table, :index]
+  defstruct [:table, :index, loaded: :all]
 
   @type t :: %__MODULE__{
           table: :ets.table(),
           index: %{module => charlist | binary},
-          standard: MapSet.t(module)
+          loaded: MapSet.t(charlist) | :all
         }
+
+  # The types a protocol can be implemented for which are not structs.
+  @built_in_types [
+    Any,
+    Atom,
+    BitString,
+    Float,
+    Function,
+    Integer,
+    List,
+    Map,
+    PID,
+    Port,
+    Reference,
+    Tuple
+  ]
 
   # Functions of a protocol that do not dispatch on their first argument.
   @protocol_meta [
@@ -43,17 +60,60 @@ defmodule Ineffective.Beam do
         {file |> :filename.rootname() |> List.to_atom(), :filename.join(path, file)}
       end
 
-    roots = [:code.lib_dir(), :filename.dirname(:code.lib_dir(:elixir))]
-
-    standard =
-      for {module, file} <- files, Enum.any?(roots, &List.starts_with?(file, &1)), do: module
-
     %__MODULE__{
       table: :ets.new(__MODULE__, [:private]),
-      index: Map.merge(Map.new(files), Map.new(modules)),
-      standard: MapSet.new(standard)
+      index: Map.merge(Map.new(files), Map.new(modules))
     }
   end
+
+  @doc """
+  Limits the result of `exporters/2` to the given applications, and all they depend on at runtime.
+
+  The code path also has modules which are only used while compiling, such as those of Mix.
+  Applications without an `.app` file are left out. Those of `modules` are always included, as their
+  application may not have one yet.
+  """
+  @spec limit_to(t, [atom], [module]) :: t
+  def limit_to(beam, applications, modules) do
+    directories =
+      for path <- paths(), {:ok, files} <- [:file.list_dir(path)], file <- files, into: %{} do
+        {List.to_string(file), path}
+      end
+
+    applications = dependencies([:kernel, :stdlib, :elixir | applications], directories, %{})
+
+    own =
+      for module <- modules, file when is_list(file) <- [beam.index[module]], do: directory(file)
+
+    %{beam | loaded: MapSet.new(own ++ Map.values(applications))}
+  end
+
+  defp dependencies([], _directories, found), do: found
+
+  defp dependencies([application | rest], directories, found) do
+    file = "#{application}.app"
+
+    with false <- is_map_key(found, application),
+         %{^file => path} <- directories,
+         {:ok, [{:application, _, properties}]} <- :file.consult(:filename.join(path, file)) do
+      next = Keyword.take(properties, [:applications, :included_applications])
+
+      dependencies(
+        Enum.concat([rest | Keyword.values(next)]),
+        directories,
+        Map.put(found, application, path)
+      )
+    else
+      _ -> dependencies(rest, directories, found)
+    end
+  end
+
+  # Modules given as a binary are part of what is checked.
+  defp loaded?(%{loaded: :all}, _file), do: true
+  defp loaded?(_beam, file) when is_binary(file), do: true
+  defp loaded?(%{loaded: directories}, file), do: directory(file) in directories
+
+  defp directory(file), do: :filename.dirname(file)
 
   @doc "Frees all memory."
   def delete(beam), do: :ets.delete(beam.table)
@@ -85,9 +145,6 @@ defmodule Ineffective.Beam do
   def add_missing(beam, missing),
     do: :ets.insert(beam.table, for(name <- missing, do: {{:missing, name}}))
 
-  @doc "Whether a module is part of Elixir or OTP."
-  def standard?(beam, module), do: module in beam.standard
-
   @doc "Whether a module exists and has debug info."
   def readable?(beam, module) do
     memoize(beam, {:readable, module}, fn ->
@@ -99,9 +156,54 @@ defmodule Ineffective.Beam do
   @spec function(t, Core.id()) :: Core.function_ir() | nil
   def function(beam, {module, _, _} = id), do: lookup(beam, module, {:function, id}, nil)
 
+  # How far a parameter is followed that is merely passed on.
+  @max_passed 3
+
+  @doc """
+  How the types of parameters are tested by a function, or by those it passes them on to.
+  """
+  @spec type_tests(t, Ineffective.Core.id()) :: %{
+          non_neg_integer => [Ineffective.Core.type_test()]
+        }
+  def type_tests(beam, id) do
+    memoize(beam, {:type_tests, id}, fn ->
+      beam
+      |> type_tests(id, @max_passed)
+      |> Enum.uniq()
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    end)
+  end
+
+  defp type_tests(beam, id, depth) do
+    case function(beam, id) do
+      %{selectors: %{types: types, passed: passed}} when depth > 0 ->
+        # Looks up every function once.
+        passed
+        |> Enum.group_by(&elem(&1, 1))
+        |> Enum.flat_map(fn {callee, passed} ->
+          tests = type_tests(beam, callee, depth - 1)
+          for {index, _, position} <- passed, {^position, test} <- tests, do: {index, test}
+        end)
+        |> Enum.concat(types)
+
+      %{selectors: %{types: types}} ->
+        types
+
+      nil ->
+        []
+    end
+  end
+
+  @doc "The size of a function's code in memory, in words."
+  def size(beam, id),
+    do: memoize(beam, {:size, id}, fn -> :erts_debug.flat_size(function(beam, id).body) end)
+
   @doc "Whether a function is defined."
   def function?(beam, {module, _, _} = id),
     do: readable?(beam, module) and :ets.member(beam.table, {:function, id})
+
+  @doc "Whether a function is implemented in native code."
+  def native?(beam, id), do: match?(%{body: :native}, function(beam, id))
 
   @doc "The exported functions of a module."
   @spec exports(t, module) :: [{atom, arity}]
@@ -114,7 +216,7 @@ defmodule Ineffective.Beam do
     exported?
   end
 
-  @doc "All modules with a function of that name, and its arities."
+  @doc "All modules with a function of that name, and its arities. See also `limit_to/3`."
   @spec exporters(t, atom) :: %{module => [arity]}
   def exporters(beam, name) do
     memoize(beam, {:exporters, name}, fn ->
@@ -132,21 +234,24 @@ defmodule Ineffective.Beam do
 
   defp read_exporters(beam) do
     beam.index
+    |> Enum.filter(fn {_module, file} -> loaded?(beam, file) end)
     |> Task.async_stream(
       fn {module, file} ->
-        case :beam_lib.chunks(file, [:exports]) do
-          {:ok, {_, exports: exports}} ->
-            {module, Enum.group_by(exports, &elem(&1, 0), &elem(&1, 1))}
+        case :beam_lib.chunks(file, [:exports, :attributes]) do
+          {:ok, {_, exports: exports, attributes: attributes}} ->
+            {module, attributes, Enum.group_by(exports, &elem(&1, 0), &elem(&1, 1))}
 
           _ ->
-            {module, %{}}
+            {module, [], %{}}
         end
       end,
       ordered: false,
       timeout: :infinity
     )
-    |> Enum.flat_map(fn {:ok, {module, exports}} ->
-      for {name, arities} <- exports, do: {{:exported_by, name}, {module, arities}}
+    |> Enum.flat_map(fn {:ok, {module, attributes, exports}} ->
+      if used?(beam, attributes),
+        do: for({name, arities} <- exports, do: {{:exported_by, name}, {module, arities}}),
+        else: []
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
     |> Map.to_list()
@@ -201,7 +306,13 @@ defmodule Ineffective.Beam do
   def fallback_to_any?(beam, protocol),
     do: lookup(beam, protocol, {:protocol, protocol}, [])[:fallback_to_any] == true
 
-  @doc "All implementations of a protocol, as modules."
+  # An implementation for a struct that is not defined anywhere is never chosen.
+  defp used?(beam, attributes) do
+    type = attributes[:__impl__][:for]
+    type == nil or type in @built_in_types or exists?(beam, type)
+  end
+
+  @doc "All implementations of a protocol, as modules, except for structs which do not exist."
   @spec implementations(t, module) :: [module]
   def implementations(beam, protocol) do
     memoize(beam, {:implementations, protocol}, fn ->
@@ -210,7 +321,9 @@ defmodule Ineffective.Beam do
       modules =
         for {module, file} <- beam.index,
             String.starts_with?(Atom.to_string(module), prefix),
-            implemented_protocol(file) == protocol,
+            attributes = attributes(file),
+            attributes[:__impl__][:protocol] == protocol,
+            used?(beam, attributes),
             do: module
 
       Enum.sort(modules)
@@ -218,12 +331,13 @@ defmodule Ineffective.Beam do
   end
 
   @doc "The protocol a module implements, or `nil`."
-  def implemented_protocol(beam, module), do: implemented_protocol(beam.index[module])
+  def implemented_protocol(beam, module),
+    do: attributes(beam.index[module])[:__impl__][:protocol]
 
-  defp implemented_protocol(file) do
+  defp attributes(file) do
     case :beam_lib.chunks(file, [:attributes]) do
-      {:ok, {_, attributes: attributes}} -> attributes[:__impl__][:protocol]
-      _ -> nil
+      {:ok, {_, attributes: attributes}} -> attributes
+      _ -> []
     end
   end
 

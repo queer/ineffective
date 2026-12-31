@@ -25,14 +25,18 @@ defmodule Ineffective.Policy do
   not matter. `:all` mentions every effect, and is overridden by an effect listed in the same rule.
   Effects not mentioned by any rule are allowed.
 
-  Besides those listed in `Ineffective.Trusted`, a project can have effects of its own. See
+  Besides those listed in `Ineffective.Native`, a project can have effects of its own. See
   `Ineffective.Declaration`.
 
-  The effect `:dynamic` stands for effects which could not be determined. As it may be any other
-  one, it is denied wherever an effect is denied, unless a rule lists it. `:all` does not.
+  The effects `:dynamic`, `:unavailable` and `:native` stand for effects which could not be
+  determined. As these may be any others, they are denied wherever an effect is denied, unless a rule
+  lists them. `:all` does not. What a rule says about `:dynamic` also applies to the other two, unless
+  these are listed as well.
   """
 
-  alias Ineffective.Trusted
+  alias Ineffective.Native
+
+  @uncertain Native.uncertain()
 
   @type pattern :: {:function, mfa} | {:module, module} | {:namespace, String.t()} | :any
   @type rule :: %{
@@ -44,7 +48,7 @@ defmodule Ineffective.Policy do
 
   @doc "Validates rules. Raises `ArgumentError` if one is invalid or has an effect not in `known`."
   @spec parse!([{String.t(), keyword}], [atom]) :: [rule]
-  def parse!(rules, known \\ Trusted.labels())
+  def parse!(rules, known \\ Native.labels())
 
   def parse!(rules, known) when is_list(rules) do
     rules
@@ -172,7 +176,7 @@ defmodule Ineffective.Policy do
   @spec restricted?([rule], mfa) :: boolean
   def restricted?(rules, id) do
     matching = Enum.filter(rules, &matches?(&1.pattern, id))
-    check_all(matching) != :ok or Enum.find_value(matching, :ok, &decide(&1, :dynamic)) != :ok
+    check_all(matching) != :ok or Enum.any?(@uncertain, &(check(rules, id, &1) != :ok))
   end
 
   @doc "Returns `:ok`, or the rule that denies an effect in a function."
@@ -181,8 +185,8 @@ defmodule Ineffective.Policy do
     matching = Enum.filter(rules, &matches?(&1.pattern, id))
     decision = Enum.find_value(matching, &decide(&1, effect))
 
-    if effect == :dynamic,
-      do: decision || check_all(matching),
+    if effect in @uncertain,
+      do: decision || Enum.find_value(matching, &decide(&1, :dynamic)) || check_all(matching),
       else: decision || :ok
   end
 
@@ -191,9 +195,8 @@ defmodule Ineffective.Policy do
     mentioned =
       for rule <- matching, effects when is_list(effects) <- [rule.allow, rule.deny], do: effects
 
-    [:other | Enum.concat(mentioned)]
+    ([:other | Enum.concat(mentioned)] -- @uncertain)
     |> Enum.uniq()
-    |> List.delete(:dynamic)
     |> Enum.find_value(:ok, fn effect ->
       with :ok <- Enum.find_value(matching, :ok, &decide(&1, effect)), do: nil
     end)
@@ -203,7 +206,7 @@ defmodule Ineffective.Policy do
     cond do
       is_list(allow) and effect in allow -> :ok
       is_list(deny) and effect in deny -> {:denied, rule}
-      effect == :dynamic -> nil
+      effect in @uncertain -> nil
       deny == :all -> {:denied, rule}
       allow == :all -> :ok
       true -> nil
