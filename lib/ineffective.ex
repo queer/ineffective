@@ -28,6 +28,7 @@ defmodule Ineffective do
           function: mfa,
           effect: Effects.label(),
           rule: Policy.rule(),
+          callback?: boolean,
           origin: Effects.origin(),
           site: Ineffective.Core.site()
         }
@@ -69,6 +70,7 @@ defmodule Ineffective do
     * `:effects` - a keyword list with the effects of a project and patterns for functions which
       have them, in addition to their other ones. See `Ineffective.Declaration`.
     * `:handles` - the same for functions which handle an effect, so that callers do not have it
+    * `:handles_in_process` - the same for functions which only do so in the process calling them
     * `:applications` - the applications which the code uses at runtime. Those they depend on are
       added. When a function is called on a module which is only known at runtime, it can be any
       module of these. All modules in the code path are considered by default, which includes Mix.
@@ -80,7 +82,7 @@ defmodule Ineffective do
     with_beam(modules, options, fn beam, assumed, declared ->
       functions = Enum.filter(functions, &Beam.function?(beam, &1))
       %{summaries: summaries} = Solver.run(beam, functions, assumed, declared)
-      Map.new(functions, &{&1, Effects.forget_types(summaries[&1].effects)})
+      Map.new(functions, &{&1, Effects.forget_details(summaries[&1].effects)})
     end)
   end
 
@@ -97,31 +99,68 @@ defmodule Ineffective do
     rules = Policy.parse!(rules, known)
     {cache, options} = Keyword.pop(options, :cache)
 
-    with_beam(modules, options, fn beam, assumed, declared ->
+    callbacks = Policy.with_callbacks(rules)
+
+    with_beam(modules, options, callbacks, fn beam, assumed, declared ->
       Enum.each(modules, &Declaration.validate!(beam, &1, known))
 
       functions =
         for module <- modules,
             id <- public_functions(beam, module),
-            Policy.restricted?(rules, id),
+            # Callbacks can be given anywhere.
+            callbacks != [] or Policy.restricted?(rules, id),
             do: id
 
       summaries = summaries(beam, functions, modules, {assumed, declared}, cache)
 
       violations =
         for id <- functions,
-            {effect, origin} <- Effects.forget_types(summaries[id].effects).labels,
+            {effect, origin} <- Effects.forget_details(summaries[id].effects).labels,
             {:denied, rule} <- [Policy.check(rules, id, effect)] do
           site = blame(id, effect, origin, rules)
-          %{function: id, effect: effect, rule: rule, origin: origin, site: site}
+
+          %{
+            function: id,
+            effect: effect,
+            rule: rule,
+            callback?: false,
+            origin: origin,
+            site: site
+          }
         end
 
-      violations
+      (violations ++ callback_violations(summaries, modules, rules))
       |> Enum.sort_by(&{length(&1.origin), &1.function})
-      |> Enum.uniq_by(&{&1.effect, &1.site})
+      |> Enum.uniq_by(&{&1.effect, &1.site, &1.callback?})
       |> Enum.sort_by(&{&1.site, &1.effect})
     end)
   end
+
+  # These are found in the function which gives the callback, be it private or anonymous.
+  defp callback_violations(summaries, modules, rules) do
+    modules = MapSet.new(modules)
+
+    for {key, summary} <- summaries,
+        {module, name, arity} <- [definition(key)],
+        module in modules,
+        {source, effect, origin} <- Effects.during(summary.effects),
+        {:denied, rule} <- [Policy.check_callback(rules, source, effect)] do
+      %{
+        function: {module, name, arity},
+        effect: effect,
+        rule: rule,
+        callback?: true,
+        origin: origin,
+        site: origin |> hd() |> elem(0)
+      }
+    end
+  end
+
+  defp definition({:variant, id, _selection}), do: definition(id)
+  defp definition({module, {:fn, name, arity, _label}, _arity}), do: {module, name, arity}
+  defp definition({kind, _, _}) when kind in [:any_module, :any_struct, :any_function], do: nil
+  defp definition({_module, _name, _arity} = id), do: id
+  defp definition({:reach, _key}), do: nil
 
   defp summaries(beam, functions, _modules, {assumed, declared}, nil),
     do: Solver.run(beam, functions, assumed, declared).summaries
@@ -168,7 +207,7 @@ defmodule Ineffective do
 
   defp denied?(_rules, _unknown, _effect), do: false
 
-  defp with_beam(modules, options, fun) do
+  defp with_beam(modules, options, callbacks \\ [], fun) do
     options =
       Keyword.validate!(options,
         modules: [],
@@ -176,6 +215,7 @@ defmodule Ineffective do
         default_assumptions: true,
         effects: [],
         handles: [],
+        handles_in_process: [],
         applications: nil
       )
 
@@ -189,7 +229,7 @@ defmodule Ineffective do
         else: beam
 
     try do
-      fun.(beam, assumed, Declaration.parse!(beam, options[:effects], options[:handles]))
+      fun.(beam, assumed, Declaration.parse!(beam, options, callbacks))
     after
       Beam.delete(beam)
     end

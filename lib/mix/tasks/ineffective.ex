@@ -30,7 +30,7 @@ defmodule Mix.Tasks.Ineffective do
     config = Mix.Project.config()[:ineffective] || []
     patterns = if patterns == [], do: [:any], else: Enum.map(patterns, &Policy.parse_pattern!/1)
     functions = Enum.flat_map(patterns, &functions/1)
-    config = Keyword.take(config, [:assume, :default_assumptions, :effects, :handles])
+    config = Keyword.delete(config, :rules)
     applications = Compile.Ineffective.applications()
     effects = Ineffective.infer(functions, [applications: applications] ++ config)
 

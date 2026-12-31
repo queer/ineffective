@@ -343,7 +343,7 @@ defmodule Ineffective.Call do
   defp unavailable(state, module, args) do
     {reached, _value, state} = reach_known(state, Value.capabilities({:values, args}))
     effects = Effects.label(:unavailable, [{@here, {:unavailable, module}}])
-    {Effects.join(effects, reached), Value.opaque([:dynamic]), state}
+    {Effects.join(effects, Effects.elsewhere(reached)), Value.opaque([:dynamic]), state}
   end
 
   # Calls a function which was found in a message, in ETS or the like. What it does is an effect of the
@@ -874,7 +874,9 @@ defmodule Ineffective.Call do
           acc
       end)
 
-    {effects, value, state}
+    # Which function calls which one is not known, so they are all called like one of them is.
+    marks = closure.called |> Map.values() |> Enum.flat_map(&Effects.marks/1) |> Enum.uniq()
+    {Effects.mark(effects, marks), value, state}
   end
 
   defp available(closure), do: MapSet.union(closure.captured, closure.given)
@@ -1091,10 +1093,10 @@ defmodule Ineffective.Call do
       end
 
     latent =
-      for {{op, head, _} = key, {args, origin}} <- effects.latent, into: %{} do
+      for {{op, head, handled} = key, {args, origin}} <- effects.latent, into: %{} do
         if use_of_available(op) == :other,
           do: {key, {Enum.map(args, &Value.widen/1), origin}},
-          else: {{op, used(head), []}, {[], origin}}
+          else: {{op, used(head), Effects.only_marks(handled)}, {[], origin}}
       end
 
     results? =
@@ -1239,7 +1241,9 @@ defmodule Ineffective.Call do
   end
 
   # Exceptions do not leave the process they are raised in.
-  defp isolate(effects, :spawn), do: Effects.handle(effects, Effects.exceptions())
+  defp isolate(effects, :spawn),
+    do: effects |> Effects.handle(Effects.exceptions()) |> Effects.elsewhere()
+
   defp isolate(effects, _), do: effects
 
   defp summary(state, key) do
@@ -1276,7 +1280,7 @@ defmodule Ineffective.Call do
   If a function has the effect `:dynamic`, all it is given counts as called.
   """
   @spec limit_latent(t, Effects.t(), crowded) :: {Effects.t(), t}
-  def limit_latent(state, %{labels: labels, latent: latent}, _crowded)
+  def limit_latent(state, %{labels: labels, latent: latent} = effects, _crowded)
       when is_map_key(labels, :dynamic) do
     # Unknown code may call whatever it can reach, so there is no point in being more specific.
     available =
@@ -1286,8 +1290,9 @@ defmodule Ineffective.Call do
           into: MapSet.new(),
           do: capability
 
-    {effects, _value, state} = reach(state, available, MapSet.new())
-    {Effects.join(%{Effects.none() | labels: labels}, effects), state}
+    {reached, _value, state} = reach(state, available, MapSet.new())
+    reached = Effects.mark(reached, Effects.marks(effects))
+    {Effects.join(%{Effects.none() | labels: labels}, reached), state}
   end
 
   def limit_latent(state, effects, crowded) do
@@ -1320,7 +1325,7 @@ defmodule Ineffective.Call do
   # Replaces the parameters in a summary by the arguments, and runs what was latent.
   defp instantiate(outer, id, summary, args) do
     state = forget(outer)
-    labels = %{summary.effects | latent: %{}}
+    labels = Effects.for_callers(%{summary.effects | latent: %{}})
 
     if state.depth >= @max_depth and summary.effects.latent != %{} do
       callable = MapSet.new([{:fun, id}])

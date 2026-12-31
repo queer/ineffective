@@ -12,6 +12,18 @@ defmodule Ineffective.Effects do
   `Ineffective.Call`), `head` is the symbolic value it depends on and `handled` are the effects
   handled around it, mostly exceptions which are caught. Its payload are the remaining arguments.
 
+  ## Handled effects
+
+  What is handled around a call is a list of
+
+      :label                  this effect, wherever it happens
+      {:raise, module}        exceptions of this type
+      {:in_process, label}    this effect, unless it happens in another process
+      {:elsewhere, :all}      nothing, but the call is made in another process, or may be
+      {:during, rule}         nothing, but the call is made while a function with this rule runs
+
+  The last two are marks. They turn labels into those of the next section, see `mark/2`.
+
   ## Origins
 
   The origin of an effect is the chain of calls leading to it, as a list of `{site, callee}`. The
@@ -20,21 +32,32 @@ defmodule Ineffective.Effects do
   ## Types of exceptions
 
   An exception of known type has the label `{:raise, module}` during inference, so that `rescue` can
-  select it. `:raise` stands for all others. See `forget_types/1`.
+  select it. `:raise` stands for all others.
+
+  ## Where effects happen
+
+  An effect of a project's own which happens in another process has the label `{:elsewhere, label}`,
+  as a handler may only apply to its own process. Effects of callbacks given to a function with a
+  rule for these also have the label `{:during, rule, label}`. This one is not passed on to callers.
+
+  `forget_details/1` replaces all of these by simple labels.
   """
 
-  alias Ineffective.Value
+  alias Ineffective.{Native, Value}
 
   @type label :: atom
+  @type mark :: {:elsewhere, :all} | {:during, rule :: String.t()}
+  @type handled :: label | {:raise, module} | {:in_process, label} | mark
   @type op :: atom | tuple
-  @type key :: {op, head :: Value.t(), handled :: [label]}
+  @type key :: {op, head :: Value.t(), [handled]}
   @type origin :: [{Ineffective.Core.site(), callee :: term}]
   @type t :: %{
-          labels: %{(label | {:raise, module} | {:rethrow, term}) => origin},
+          labels: %{(label | tuple) => origin},
           latent: %{key => {[Value.t()], origin}}
         }
 
   @exceptions [:raise, :throw, :exit]
+  @elsewhere {:elsewhere, :all}
 
   def none, do: %{labels: %{}, latent: %{}}
 
@@ -69,39 +92,118 @@ defmodule Ineffective.Effects do
   @doc "Removes effects which are handled, such as exceptions which are caught."
   def handle(effects, []), do: effects
 
-  def handle(effects, labels) do
+  def handle(effects, handled) do
+    # Which types a function raises that is not known yet cannot be told apart.
+    outer = Enum.reject(handled, &match?({:raise, _}, &1))
+
     latent =
-      for {{op, head, handled}, payload} <- effects.latent, reduce: none() do
+      for {{op, head, inner}, payload} <- effects.latent, reduce: none() do
         acc ->
-          # Which types a function raises that is not known yet cannot be told apart.
-          classes = Enum.filter(labels, &is_atom/1)
-          key = {op, head, Enum.sort(Enum.uniq(classes ++ handled))}
+          key = {op, head, around(inner, outer)}
           join(acc, %{labels: %{}, latent: %{key => payload}})
       end
 
-    %{latent | labels: drop(effects.labels, labels)}
+    %{latent | labels: handle_labels(effects.labels, handled)}
   end
 
-  @doc "Removes labels. `:raise` includes exceptions of known type."
-  def drop(labels, dropped) do
-    labels = Map.drop(labels, dropped)
+  @doc """
+  Marks everything as happening in another process, or while a function with a rule for callbacks
+  runs. Marks are among the handled effects of a latent one.
+  """
+  @spec mark(t, [mark]) :: t
+  def mark(effects, marks), do: handle(effects, marks)
 
-    if :raise in dropped,
-      do: Map.reject(labels, &match?({{:raise, _}, _}, &1)),
-      else: labels
+  @doc "The same, but only for the effects of functions which are given as arguments."
+  @spec mark_latent(t, [mark]) :: t
+  def mark_latent(effects, marks), do: %{mark(effects, marks) | labels: effects.labels}
+
+  @doc "Marks everything as happening in another process, or maybe doing so."
+  def elsewhere(effects), do: mark(effects, [@elsewhere])
+
+  @doc """
+  The marks of any latent effect.
+
+  They have to be kept for all effects if it is forgotten which ones they are for.
+  """
+  @spec marks(t) :: [mark]
+  def marks(effects) do
+    effects.latent
+    |> Enum.flat_map(fn {{_, _, handled}, _} -> only_marks(handled) end)
+    |> Enum.uniq()
   end
+
+  @doc "Leaves out what is handled."
+  @spec only_marks([handled]) :: [mark]
+  def only_marks(handled), do: Enum.filter(handled, &mark?/1)
+
+  defp mark?({kind, _}), do: kind in [:elsewhere, :during]
+  defp mark?(_label), do: false
+
+  # A handler for its own process does not apply to a call which is made in another one.
+  defp around(inner, outer) do
+    outer =
+      if @elsewhere in inner, do: Enum.reject(outer, &match?({:in_process, _}, &1)), else: outer
+
+    Enum.sort(Enum.uniq(outer ++ inner))
+  end
+
+  # The order matters. Marks for another process are set by the innermost handler, see `around/2`.
+  defp handle_labels(labels, handled) do
+    during =
+      for {:during, rule} <- handled,
+          {label, origin} <- labels,
+          simple = simple(label),
+          into: %{},
+          do: {{:during, rule, simple}, origin}
+
+    labels = Map.drop(labels, for({:in_process, label} <- handled, do: label))
+
+    labels =
+      if @elsewhere in handled,
+        do: Map.new(labels, fn {label, origin} -> {elsewhere_label(label), origin} end),
+        else: labels
+
+    labels
+    |> Map.drop(handled ++ for(label <- handled, is_atom(label), do: {:elsewhere, label}))
+    |> Map.reject(fn {label, _} -> :raise in handled and match?({:raise, _}, label) end)
+    |> Map.merge(during)
+  end
+
+  # Where other effects happen makes no difference.
+  defp elsewhere_label(label),
+    do: if(is_atom(label) and label not in Native.labels(), do: {:elsewhere, label}, else: label)
+
+  defp simple(label) when is_atom(label), do: label
+  defp simple({:raise, _type}), do: :raise
+  defp simple({:elsewhere, label}), do: label
+  defp simple(_label), do: nil
+
+  @doc "The effects a function has for its callers, who are not checked for its use of callbacks."
+  def for_callers(effects) do
+    %{effects | labels: Map.reject(effects.labels, &match?({{:during, _, _}, _}, &1))}
+  end
+
+  @doc "The effects of callbacks which are given to functions with a rule for them."
+  @spec during(t) :: [{rule :: String.t(), label, origin}]
+  def during(effects),
+    do: for({{:during, rule, label}, origin} <- effects.labels, do: {rule, label, origin})
 
   @doc "The labels of raised exceptions with a known type."
   def raised_types(effects), do: for({{:raise, _} = type, _} <- effects.labels, do: type)
 
-  @doc "Replaces labels of known exceptions by `:raise`."
-  def forget_types(effects) do
-    {types, labels} = Map.split_with(effects.labels, &match?({{:raise, _}, _}, &1))
+  @doc "Leaves only simple labels, with the shortest origin."
+  def forget_details(effects) do
+    %{labels: labels} = for_callers(effects)
+    {simple, detailed} = Map.split_with(labels, fn {label, _} -> is_atom(label) end)
 
-    case Enum.min_by(types, fn {type, origin} -> {length(origin), type} end, fn -> nil end) do
-      nil -> effects
-      {_type, origin} -> %{effects | labels: Map.put_new(labels, :raise, origin)}
-    end
+    labels =
+      detailed
+      |> Enum.sort_by(fn {label, origin} -> {length(origin), label} end)
+      |> Enum.reduce(simple, fn {label, origin}, labels ->
+        Map.put_new(labels, simple(label), origin)
+      end)
+
+    %{effects | labels: labels}
   end
 
   @doc """
@@ -133,7 +235,7 @@ defmodule Ineffective.Effects do
       |> Enum.map(fn {{_, _, handled}, _} -> handled end)
       |> Enum.reduce(fn left, right -> Enum.filter(left, &(&1 in right)) end)
 
-    key = {op, head, handled}
+    key = {op, head, around(handled, marks(%{latent: group}))}
 
     group
     |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)

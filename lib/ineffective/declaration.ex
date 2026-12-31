@@ -63,17 +63,34 @@ defmodule Ineffective.Declaration do
 
   Any effect can be handled, unless it stands for unknown ones, like `:dynamic`. That it really is
   taken care of cannot be verified, so this is as much a matter of trust as `:assume`.
+
+  ### Other processes
+
+  `@handles` promises to take care of an effect wherever it happens, even in a process which is
+  started by a function that is given, and even if this process lives longer than the call. A
+  database transaction does not do that: it belongs to the process which opened it. So the example
+  above should be
+
+      @handles_in_process :in_transaction
+      def transaction(fun), do: Repo.transaction(fun)
+
+  Now the effect is only handled in the process which calls the function. It is still there for a
+  function which runs in another process, or may do so because it is sent in a message, stored
+  somewhere, or given to code which is not known. Such a process has to open its own transaction.
+
+  This is available for effects of a project's own. In the configuration, it is the option
+  `:handles_in_process`. In Erlang, it is written as `{in_process, in_transaction}`.
   """
 
   alias Ineffective.{Beam, Core, Effects, Native, Policy}
 
   @type effects :: [atom]
-  @type handled :: [atom]
+  @type handled :: [Effects.handled()]
   @type t :: %{mfa => {effects, handled}}
 
   ## In code
 
-  @attributes [:effect, :handles]
+  @attributes [:effect, :handles, :handles_in_process]
 
   @doc false
   defmacro __using__(_options) do
@@ -90,10 +107,11 @@ defmodule Ineffective.Declaration do
   @doc false
   def __on_definition__(env, kind, name, args, _guards, _body) do
     case take_attributes(env.module) do
-      [[], []] ->
+      [[], [], []] ->
         :ok
 
-      [effects, handled] when kind in [:def, :defp] ->
+      [effects, handled, in_process] when kind in [:def, :defp] ->
+        handled = handled ++ in_process(in_process)
         declaration = {{name, length(args)}, effects, handled}
         Module.put_attribute(env.module, :ineffective, declaration)
 
@@ -104,9 +122,11 @@ defmodule Ineffective.Declaration do
 
   @doc false
   defmacro __before_compile__(env) do
-    if take_attributes(env.module) != [[], []],
+    if take_attributes(env.module) != [[], [], []],
       do: error!(env, "@effect or @handles is not followed by a function")
   end
+
+  defp in_process(effects), do: Enum.map(effects, &{:in_process, &1})
 
   defp take_attributes(module) do
     for attribute <- @attributes do
@@ -143,24 +163,38 @@ defmodule Ineffective.Declaration do
   @doc """
   Finds the functions with declared effects in a configuration.
 
-  Raises `ArgumentError` if a function or module does not exist, as the effect would be missed.
+  `options` are `:effects`, `:handles` and `:handles_in_process`. `callbacks` are the functions with a
+  rule for callbacks, whose effects are to be marked. Raises `ArgumentError` if a function or module
+  does not exist, as the effect would be missed.
   """
-  @spec parse!(Beam.t(), keyword, keyword) :: t
-  def parse!(beam, effects, handles) do
-    known = known(effects)
-
-    if not Keyword.keyword?(handles),
-      do: raise(ArgumentError, "expected a keyword list of effects, got: #{inspect(handles)}")
-
-    Policy.effects!("the option :handles", Keyword.keys(handles), known -- Native.uncertain())
+  @spec parse!(Beam.t(), keyword, [String.t()]) :: t
+  def parse!(beam, options, callbacks) do
+    known = known(options[:effects])
+    handled!(:handles, options, known -- Native.uncertain())
+    handled!(:handles_in_process, options, known -- Native.labels())
 
     declared =
-      for({effect, id} <- functions!(beam, effects), do: {id, {[effect], []}}) ++
-        for {effect, id} <- functions!(beam, handles), do: {id, {[], [effect]}}
+      for({effect, id} <- functions!(beam, options[:effects]), do: {id, {[effect], []}}) ++
+        for({effect, id} <- functions!(beam, options[:handles]), do: {id, {[], [effect]}}) ++
+        for {effect, id} <- functions!(beam, options[:handles_in_process]) do
+          {id, {[], in_process([effect])}}
+        end ++
+        for {rule, id} <- functions!(beam, for(source <- callbacks, do: {source, [source]})) do
+          {id, {[], [{:during, rule}]}}
+        end
 
     Enum.reduce(declared, %{}, fn {id, declaration}, all ->
       Map.update(all, id, declaration, &merge(&1, declaration))
     end)
+  end
+
+  defp handled!(option, options, allowed) do
+    handles = options[option]
+
+    if not Keyword.keyword?(handles),
+      do: raise(ArgumentError, "expected a keyword list of effects, got: #{inspect(handles)}")
+
+    Policy.effects!("the option #{inspect(option)}", Keyword.keys(handles), allowed)
   end
 
   defp functions!(beam, option) do
@@ -227,8 +261,11 @@ defmodule Ineffective.Declaration do
   @doc "Applies a declaration to the inferred effects of a function."
   @spec apply_to(Effects.t(), {effects, handled}, Effects.origin()) :: Effects.t()
   def apply_to(inferred, {effects, handled}, origin) do
+    marks = Effects.only_marks(handled)
+
     inferred
-    |> Effects.handle(handled)
+    |> Effects.handle(handled -- marks)
+    |> Effects.mark_latent(marks)
     |> Effects.join(%{Effects.none() | labels: Map.new(effects, &{&1, origin})})
   end
 
@@ -239,8 +276,10 @@ defmodule Ineffective.Declaration do
       case declaration do
         {{name, arity}, effects, handled} when is_list(effects) and is_list(handled) ->
           source = Exception.format_mfa(module, name, arity)
+          in_process = for {:in_process, effect} <- handled, do: effect
           Policy.effects!(source, effects, known)
-          Policy.effects!(source, handled, known -- Native.uncertain())
+          Policy.effects!(source, in_process, known -- Native.labels())
+          Policy.effects!(source, handled -- in_process(in_process), known -- Native.uncertain())
 
         _ ->
           raise ArgumentError,

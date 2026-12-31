@@ -1,0 +1,152 @@
+defmodule Ineffective.CallbackTest do
+  use Ineffective.EffectCase, async: false
+
+  @code """
+  defmodule Provider do
+    use Ineffective
+    @effect :provider
+    def call(x \\\\ 1), do: x
+  end
+  defmodule Repo do
+    def transaction(fun), do: fun.()
+    def transaction(fun, _options), do: fun.()
+    def rescued(fun), do: (try do fun.() rescue _ -> 1 end)
+  end
+  """
+
+  @rules [{"Repo.transaction/1", callbacks: [deny: [:provider]]}]
+
+  defp violations(code, rules \\ @rules) do
+    options =
+      options(compile("#{@code}\ndefmodule Shop do\n#{code}\nend"), effects: [provider: []])
+
+    for violation <- Ineffective.check([Shop, Repo], rules, options) do
+      assert violation.callback?
+      {_, name, _} = violation.function
+      {name, violation.effect}
+    end
+    |> Enum.sort()
+  end
+
+  test "are only checked while they run" do
+    code = """
+    def before do
+      Provider.call()
+      Repo.transaction(fn -> :ok end)
+    end
+
+    def later, do: Repo.transaction(fn -> &Provider.call/0 end).()
+    def inside, do: Repo.transaction(fn -> Provider.call() end)
+    def captured, do: Repo.transaction(&Provider.call/0)
+    def other, do: Repo.transaction(&Provider.call/0, [])
+    """
+
+    assert violations(code) == [captured: :provider, inside: :provider]
+  end
+
+  test "are reported where they are given, not for callers of that" do
+    code = """
+    def public, do: helper()
+    def twice, do: helper()
+    defp helper, do: Repo.transaction(fn -> Provider.call() end)
+    def given, do: through(&Provider.call/0)
+    defp through(f), do: Repo.transaction(fn -> f.() end)
+    def nested, do: Enum.each([1], fn _ -> Repo.transaction(&Provider.call/0) end)
+    """
+
+    assert violations(code) == [given: :provider, helper: :provider, nested: :provider]
+  end
+
+  test "are checked if exceptions are caught" do
+    code = """
+    def outside do
+      Repo.transaction(fn -> Provider.call() && raise "a" end)
+    rescue
+      _ -> :error
+    end
+
+    def inside do
+      Repo.transaction(fn -> (try do Provider.call() rescue _ -> 1 end) end)
+    end
+    """
+
+    assert violations(code) == [inside: :provider, outside: :provider]
+    rules = [{"Repo.rescued/1", callbacks: [deny: [:raise]]}]
+    assert violations("def run, do: Repo.rescued(fn -> raise \"a\" end)", rules) == [run: :raise]
+  end
+
+  test "are denied if they are not known" do
+    code = """
+    def missing, do: Repo.transaction(&Missing.run/0)
+    def dynamic, do: Repo.transaction(fn -> apply(:ets.first(:a), :ets.first(:a), [1]) end)
+    def stored, do: Repo.transaction(Process.get(:callback))
+    def parameter(f), do: Repo.transaction(f)
+    """
+
+    assert violations(code) == [dynamic: :dynamic, missing: :unavailable]
+
+    rules = [{"Repo.transaction/1", callbacks: [deny: [:provider, :hook], allow: [:dynamic]]}]
+    assert violations(code, rules) == [stored: :hook]
+  end
+
+  test "are found if the function is called by something else" do
+    code = """
+    def applied, do: apply(Repo, :transaction, [&Provider.call/0])
+    def mapped, do: Enum.map([&Provider.call/0], &Repo.transaction/1)
+    def nested, do: Repo.transaction(fn -> Repo.transaction(&Provider.call/0) end)
+    def spawned, do: spawn(fn -> Repo.transaction(&Provider.call/0) end)
+    """
+
+    assert violations(code) |> Keyword.keys() |> Enum.uniq() ==
+             [:applied, :mapped, :nested, :spawned]
+  end
+
+  test "are found if it is forgotten which one is used where" do
+    fields = Enum.map_join(1..40, ", ", &"f#{&1}: &Provider.call/0")
+    calls = Enum.map_join(1..39, "; ", &"m.f#{&1}.()")
+
+    code = """
+    def many, do: go(%{#{fields}})
+    defp go(m), do: (#{calls}; Repo.transaction(m.f40))
+    def none, do: only_calls(%{#{fields}})
+    defp only_calls(m), do: (#{calls}; m.f40.())
+    """
+
+    assert violations(code) == [many: :provider]
+
+    # Unknown code may call one of these functions with the other one.
+    unknown = "apply(:ets.first(:a), :ets.first(:a), [f])"
+
+    code = """
+    def one, do: run(&Provider.call/0)
+    defp run(f), do: (#{unknown}; Repo.transaction(f))
+    def two, do: Missing.run({fn f -> Repo.transaction(f) end, &Provider.call/0})
+    def none, do: Missing.run({fn f -> f.() end, &Provider.call/0})
+    """
+
+    assert violations(code) == [one: :provider, two: :provider]
+  end
+
+  test "rules for callbacks do not change others" do
+    rules = [{"Repo.transaction/1", deny: [:provider], callbacks: [deny: [:io]]}]
+    assert violations("def run, do: Repo.transaction(&Provider.call/0)", rules) == []
+
+    options = options(compile(@code), effects: [provider: []])
+    rules = [{"Repo.transaction/1", callbacks: [deny: :all]}, {"Provider", deny: [:provider]}]
+    assert [%{callback?: false}] = Ineffective.check([Provider], rules, options)
+  end
+
+  test "invalid rules raise" do
+    options = options(compile(@code), effects: [provider: []])
+
+    for rule <- [
+          {"Repo", callbacks: [deny: [:provider]]},
+          {"Repo.transaction/3", callbacks: [deny: [:provider]]},
+          {"Repo.transaction/1", callbacks: [deny: [:provder]]},
+          {"Repo.transaction/1", callbacks: [refuse: [:provider]]},
+          {"Repo.transaction/1", callbacks: :provider}
+        ] do
+      assert_raise ArgumentError, fn -> Ineffective.check([Repo], [rule], options) end
+    end
+  end
+end

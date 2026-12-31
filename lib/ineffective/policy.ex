@@ -32,6 +32,25 @@ defmodule Ineffective.Policy do
   determined. As these may be any others, they are denied wherever an effect is denied, unless a rule
   lists them. `:all` does not. What a rule says about `:dynamic` also applies to the other two, unless
   these are listed as well.
+
+  ## Callbacks
+
+  A function which is given to another one may have to be more careful than the code around it. A
+  rule for callbacks applies to functions given to the one it is for, and only while they run:
+
+      {"MyApp.Repo.transaction/1", callbacks: [deny: [:net]]}
+
+      # Fine.
+      HTTP.post(order)
+      Repo.transaction(fn -> Repo.insert(order) end)
+
+      # Not in a transaction.
+      Repo.transaction(fn -> HTTP.post(order) end)
+
+  This is checked in the whole project, no matter what other rules say about the code which gives the
+  callback. It only applies to a function with this name and number of arguments, so other variants
+  need a rule of their own. As above, a callback which cannot be determined is denied, unless the rule
+  allows this. One that was found in a message or in state has the effect `:hook`.
   """
 
   alias Ineffective.Native
@@ -43,7 +62,8 @@ defmodule Ineffective.Policy do
           source: String.t(),
           pattern: pattern,
           allow: :all | [atom],
-          deny: :all | [atom]
+          deny: :all | [atom],
+          callbacks: %{source: String.t(), allow: :all | [atom], deny: :all | [atom]} | nil
         }
 
   @doc "Validates rules. Raises `ArgumentError` if one is invalid or has an effect not in `known`."
@@ -61,32 +81,50 @@ defmodule Ineffective.Policy do
     do: raise(ArgumentError, "expected a list of rules, got: #{inspect(other)}")
 
   defp parse_rule!({source, options}, known) when is_binary(source) and is_list(options) do
-    options =
-      try do
-        Keyword.validate!(options, allow: [], deny: [])
-      rescue
-        error in ArgumentError ->
-          reraise ArgumentError,
-                  "invalid rule for #{inspect(source)}: #{error.message}",
-                  __STACKTRACE__
-      end
+    options = validate!(source, options, allow: [], deny: [], callbacks: nil)
+    pattern = parse_pattern!(source)
 
-    rule = %{
-      source: source,
-      pattern: parse_pattern!(source),
-      allow: effects!(source, options[:allow], known),
-      deny: effects!(source, options[:deny], known)
-    }
+    if options[:callbacks] && not match?({:function, _}, pattern) do
+      raise ArgumentError,
+            "the rule for #{inspect(source)} has the option :callbacks, which only works for a function"
+    end
 
-    if contradictory?(rule.allow, rule.deny),
-      do: raise(ArgumentError, "the rule for #{inspect(source)} both allows and denies an effect")
-
-    rule
+    source
+    |> parse_effects!(options, known)
+    |> Map.merge(%{
+      pattern: pattern,
+      callbacks:
+        options[:callbacks] &&
+          parse_effects!(
+            source,
+            validate!(source, options[:callbacks], allow: [], deny: []),
+            known
+          )
+    })
   end
 
   defp parse_rule!(other, _known) do
     raise ArgumentError,
           "expected a rule like {\"MyApp.Core.*\", deny: :all}, got: #{inspect(other)}"
+  end
+
+  defp validate!(source, options, defaults) do
+    Keyword.validate!(options, defaults)
+  rescue
+    error in [ArgumentError, FunctionClauseError] ->
+      reraise ArgumentError,
+              "invalid rule for #{inspect(source)}: #{Exception.message(error)}",
+              __STACKTRACE__
+  end
+
+  defp parse_effects!(source, options, known) do
+    allow = effects!(source, options[:allow], known)
+    deny = effects!(source, options[:deny], known)
+
+    if contradictory?(allow, deny),
+      do: raise(ArgumentError, "the rule for #{inspect(source)} both allows and denies an effect")
+
+    %{source: source, allow: allow, deny: deny}
   end
 
   defp contradictory?(:all, :all), do: true
@@ -181,8 +219,21 @@ defmodule Ineffective.Policy do
 
   @doc "Returns `:ok`, or the rule that denies an effect in a function."
   @spec check([rule], mfa, atom) :: :ok | {:denied, rule}
-  def check(rules, id, effect) do
-    matching = Enum.filter(rules, &matches?(&1.pattern, id))
+  def check(rules, id, effect),
+    do: rules |> Enum.filter(&matches?(&1.pattern, id)) |> check_matching(effect)
+
+  @doc "The functions with a rule for callbacks, as written there."
+  @spec with_callbacks([rule]) :: [String.t()]
+  def with_callbacks(rules), do: for(%{callbacks: %{source: source}} <- rules, do: source)
+
+  @doc "Returns `:ok`, or the rule that denies an effect in a function given to `source`."
+  @spec check_callback([rule], String.t(), atom) :: :ok | {:denied, rule}
+  def check_callback(rules, source, effect) do
+    rule = Enum.find(rules, &(&1.source == source))
+    with {:denied, _} <- check_matching([rule.callbacks], effect), do: {:denied, rule}
+  end
+
+  defp check_matching(matching, effect) do
     decision = Enum.find_value(matching, &decide(&1, effect))
 
     if effect in @uncertain,

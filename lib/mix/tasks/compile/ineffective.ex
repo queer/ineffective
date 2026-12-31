@@ -30,6 +30,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
     * `:effects` - effects of the project's own, and functions which have them:
       `[billing: ["Stripe.*"], personal_data: []]`. See `Ineffective.Declaration`.
     * `:handles` - functions which handle an effect: `[billing: ["MyApp.Billing.try/1"]]`
+    * `:handles_in_process` - the same, but only for the process which calls them
   """
 
   use Mix.Task.Compiler
@@ -50,7 +51,8 @@ defmodule Mix.Tasks.Compile.Ineffective do
         assume: [],
         default_assumptions: true,
         effects: [],
-        handles: []
+        handles: [],
+        handles_in_process: []
       )
 
     config = [applications: applications()] ++ config
@@ -132,8 +134,10 @@ defmodule Mix.Tasks.Compile.Ineffective do
   defp diagnostic(
          %{function: function, effect: effect, rule: rule, site: {file, line}} = violation
        ) do
+    where = if violation.callback?, do: " in a callback", else: ""
+
     message = """
-    #{Report.function(function)} has the effect #{inspect(effect)}, \
+    #{Report.function(function)} has the effect #{inspect(effect)}#{where}, \
     which is denied by the rule for #{inspect(rule.source)}
 
     #{Report.explain(function, violation.origin)}

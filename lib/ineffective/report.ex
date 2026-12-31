@@ -35,11 +35,14 @@ defmodule Ineffective.Report do
   end
 
   defp handled(handled) do
-    case handled -- Effects.exceptions() do
+    case (handled -- Effects.exceptions()) -- Effects.only_marks(handled) do
       [] -> ""
-      handled -> ", except for " <> Enum.map_join(handled, ", ", &inspect/1)
+      handled -> ", except for " <> Enum.map_join(handled, ", ", &handled_effect/1)
     end
   end
+
+  defp handled_effect({:in_process, effect}), do: "#{inspect(effect)} in the same process"
+  defp handled_effect(effect), do: inspect(effect)
 
   defp latent(op, head) do
     [{:sym, root, path}] = Map.keys(head)
