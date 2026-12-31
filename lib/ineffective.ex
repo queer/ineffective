@@ -63,8 +63,8 @@ defmodule Ineffective do
 
     * `:modules` - a list of `{name, binary}` with modules which are not in the code path
     * `:assume` - a list of `{pattern, effects}` for functions or modules whose effects should not
-      be inferred, with patterns as described in `Ineffective.Policy`. This is useful for native
-      code. The functions are assumed not to call any function they are given.
+      be inferred when they are called, with patterns as described in `Ineffective.Policy`. This is
+      useful for native code. See `Ineffective.Assumptions` for what else is assumed.
     * `:default_assumptions` - whether to use those in `Ineffective.Assumptions` as well, which is
       the default
     * `:effects` - a keyword list with the effects of a project and patterns for functions which
@@ -248,15 +248,25 @@ defmodule Ineffective do
         do: {target, effects}
   end
 
-  defp parse_assumption!({source, effects}, known) do
+  defp parse_assumption!({source, effects}, known),
+    do: parse_assumption!({source, effects, []}, known)
+
+  defp parse_assumption!({source, effects, options}, known)
+       when options in [[], [leaf: true], [leaf: false]] do
     case {Policy.parse_pattern!(source), Policy.effects!(source, effects, known)} do
       {{kind, target}, effects} when kind in [:function, :module] and is_list(effects) ->
-        {target, effects}
+        {target, {effects, options[:leaf] == true}}
 
       _ ->
-        raise ArgumentError,
-              "invalid assumption for #{inspect(source)}, expected a module or function and a " <>
-                "list of effects"
+        invalid_assumption!(source)
     end
+  end
+
+  defp parse_assumption!(other, _known), do: invalid_assumption!(other)
+
+  defp invalid_assumption!(assumption) do
+    raise ArgumentError,
+          "invalid assumption #{inspect(assumption)}, expected a module or function, a list of " <>
+            "effects, and optionally `leaf: true`"
   end
 end

@@ -122,6 +122,7 @@ defmodule Ineffective.Report do
   defp callee(:declared), do: "is declared to have the effect"
   defp callee(:reraise), do: "raises an exception again"
   defp callee({:latent, _op}), do: "calls something given as an argument"
+  defp callee({:assumed, id}), do: "calls #{function(id)}, which is assumed to have the effect"
 
   defp callee({:unavailable, module}),
     do: "calls #{inspect(module)}, which does not exist or has no debug info"

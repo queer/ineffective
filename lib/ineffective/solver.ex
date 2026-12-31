@@ -33,7 +33,8 @@ defmodule Ineffective.Solver do
   @doc """
   Computes summaries for all `roots` and their dependencies.
 
-  `assumed` maps functions or modules to labels which are used instead of inferring them.
+  `assumed` maps functions or modules to labels which are used instead of inferring them, and
+  whether they are leaves, see `Ineffective.Assumptions`.
   `declared` maps functions to effects they have or handle in addition to that.
   `known` are summaries which were computed before, including everything they depend on.
   """

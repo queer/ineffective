@@ -61,7 +61,27 @@ defmodule Ineffective.Assumptions do
   These assumptions are the only knowledge about functions which have code. Nothing else depends on
   them, and all of them can be changed.
 
-  ## Changing them
+  ## What is assumed
+
+  An assumption is `{pattern, effects}`. It describes what a call does:
+
+    * Callers have these effects, and nothing is inferred from the code of the function, or of
+      what it calls.
+    * Functions it is given count as called, as nobody knows what it does with them. This may
+      happen in another process, so `@handles_in_process` does not apply to them.
+    * What it returns is only known from its typespec. Calling a function found there is a `:hook`.
+
+  With `{pattern, effects, leaf: true}`, it calls nothing that it is given, and returns no functions
+  but those. This gives better results for functions which only work with data. **If it is wrong,
+  the effects of callbacks are missed**, and nothing warns about that. A new version of a library
+  can make it wrong.
+
+  Assumptions say nothing about the function itself. When it belongs to the checked project, rules
+  still apply to what its code does, so assuming no effects for a function does not hide that it
+  has some. Its callers are only checked for the assumed ones. Reports tell where an effect was
+  assumed.
+
+  ## Changing the defaults
 
   An entry in `:assume` replaces the default for the same function. An entry for a module replaces
   all defaults for functions of this module:
@@ -79,9 +99,10 @@ defmodule Ineffective.Assumptions do
         ...
       ]
 
-  ## Assumptions
+  ## Defaults
 
-  As with `:assume`, the functions are also assumed not to call functions they are given.
+  All of these are leaves. What they are given often contains functions, which they only call in the
+  cases listed here.
 
   #{for {reason, assumptions} <- @assumptions do
     names = Enum.map_join(assumptions, "\n", fn {source, effects} -> "      * `#{source}` - `#{inspect(effects)}`" end)
@@ -89,7 +110,11 @@ defmodule Ineffective.Assumptions do
   end}
   """
 
-  @doc "All assumptions, in the format of the option `:assume`."
-  @spec default() :: [{String.t(), [atom]}]
-  def default, do: Enum.flat_map(@assumptions, &elem(&1, 1))
+  @doc "All default assumptions, in the format of the option `:assume`."
+  @spec default() :: [{String.t(), [atom], keyword}]
+  def default do
+    for {_reason, assumptions} <- @assumptions,
+        {source, effects} <- assumptions,
+        do: {source, effects, leaf: true}
+  end
 end

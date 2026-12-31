@@ -47,6 +47,10 @@ defmodule Ineffective.Core do
 
   alias Ineffective.Value
 
+  # Records of their own type are new in OTP 29. Older versions have no such nodes.
+  @compile {:no_warn_undefined,
+            [{:cerl, :record_es, 1}, {:cerl, :record_pair_val, 1}, {:cerl, :record_arg, 1}]}
+
   @type_checks [
     :is_atom,
     :is_binary,

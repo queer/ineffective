@@ -16,9 +16,9 @@ defmodule Ineffective.CallbackTest do
 
   @rules [{"Repo.transaction/1", callbacks: [deny: [:provider]]}]
 
-  defp violations(code, rules \\ @rules) do
-    options =
-      options(compile("#{@code}\ndefmodule Shop do\n#{code}\nend"), effects: [provider: []])
+  defp violations(code, rules \\ @rules, options \\ [], others \\ "") do
+    modules = compile("#{@code}\n#{others}\ndefmodule Shop do\n#{code}\nend")
+    options = options(modules, [effects: [provider: []]] ++ options)
 
     for violation <- Ineffective.check([Shop, Repo], rules, options) do
       assert violation.callback?
@@ -99,6 +99,36 @@ defmodule Ineffective.CallbackTest do
 
     assert violations(code) |> Keyword.keys() |> Enum.uniq() ==
              [:applied, :mapped, :nested, :spawned]
+  end
+
+  test "are found if nothing is inferred for the function" do
+    protocol = """
+    defprotocol Runs do
+      def go(x, f)
+    end
+    defimpl Runs, for: Atom do
+      def go(_, f), do: f.()
+    end
+    """
+
+    for {code, function, options} <- [
+          {"Repo.transaction(f)", "Repo.transaction/1", [assume: [{"Repo", [:net]}]]},
+          {"send(self(), f)", ":erlang.send/2", []},
+          {"spawn(f)", ":erlang.spawn/1", []},
+          {"Runs.go(:a, f)", "Runs.go/2", []}
+        ] do
+      code = """
+      def known, do: (f = &Provider.call/0; #{code})
+      def through, do: through(&Provider.call/0)
+      defp through(f), do: #{code}
+      def none, do: (f = fn -> 1 end; #{code})
+      def outside, do: (f = fn -> 1 end; Provider.call(); #{code})
+      """
+
+      rules = [{function, callbacks: [deny: [:provider]]}]
+      expected = [known: :provider, through: :provider]
+      assert violations(code, rules, options, protocol) == expected, function
+    end
   end
 
   test "are found if it is forgotten which one is used where" do

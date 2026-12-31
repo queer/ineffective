@@ -682,12 +682,13 @@ defmodule Ineffective.Call do
 
   defp assumed(state, {module, _, _} = id) do
     case state.assumed do
-      %{^id => labels} ->
-        labels
+      %{^id => assumption} ->
+        assumption
 
       # A function which is known not to exist has no effects.
-      %{^module => labels} ->
-        if Beam.function?(state.beam, id) or not Beam.readable?(state.beam, module), do: labels
+      %{^module => assumption} ->
+        if Beam.function?(state.beam, id) or not Beam.readable?(state.beam, module),
+          do: assumption
 
       %{} ->
         nil
@@ -770,18 +771,19 @@ defmodule Ineffective.Call do
       if unknown? and length(implementations) <= @max_modules do
         implementations -- structs(protocol, [Function] -- function_type(capabilities))
       else
-        Enum.filter(implementations, &relevant?(protocol, capabilities, &1))
+        relevant = MapSet.new(structs(protocol, types(capabilities)))
+        Enum.filter(implementations, &(&1 in relevant))
       end
 
     {relevant, unknown? and length(relevant) < length(implementations)}
   end
 
-  # Whether a value with these capabilities is known to have the type an implementation is for.
-  defp relevant?(protocol, capabilities, implementation) do
+  # The types a value with these capabilities is known to have, as in implementations of protocols.
+  defp types(capabilities) do
     # A module may have been used to create a struct.
     structs = for {kind, name} when kind in [:struct, :module] <- capabilities, do: name
     data = Map.values(@type_modules) -- [Function]
-    implementation in structs(protocol, function_type(capabilities) ++ structs ++ [Any | data])
+    function_type(capabilities) ++ structs ++ [Any | data]
   end
 
   defp function_type(capabilities),
@@ -1117,6 +1119,20 @@ defmodule Ineffective.Call do
 
   ## Invocation
 
+  # Nothing is known about how a function with assumed effects uses what it is given, unless it is
+  # assumed to be a leaf. These call nothing, and return no functions but those they are given.
+  defp assumed_call(state, id, {labels, leaf?}, args) do
+    effects = labels(labels, {:assumed, id})
+
+    if leaf? do
+      {effects, Value.widen({:values, args}), state}
+    else
+      {reached, _value, state} = reach_known(state, Value.capabilities({:values, args}))
+      value = Spec.result(state.beam, id, Value.opaque([:dynamic]))
+      {Effects.join(effects, Effects.elsewhere(reached)), value, state}
+    end
+  end
+
   @doc "Calls a known function."
   @spec invoke(t, Ineffective.Core.id(), [Value.t()], literals) :: outcome
   def invoke(state, {module, name, _} = id, args, literals \\ %{}) do
@@ -1124,16 +1140,16 @@ defmodule Ineffective.Call do
 
     cond do
       assumed != nil ->
-        declare({labels(assumed, id), Value.widen({:values, args}), state}, id)
+        without_summary(state, id, args, &assumed_call(&1, id, assumed, &2))
 
       Primitive.primitive?(id) ->
-        state |> Primitive.call(id, args) |> declare(id)
+        without_summary(state, id, args, &Primitive.call(&1, id, &2))
 
       Beam.native?(state.beam, id) ->
-        state |> native(id, args) |> declare(id)
+        without_summary(state, id, args, &native(&1, id, &2))
 
       Beam.protocol_function?(state.beam, id) ->
-        state |> run({:dispatch, module, name}, args) |> declare(id)
+        without_summary(state, id, args, &run(&1, {:dispatch, module, name}, &2))
 
       # Looks for modules at run time, until the protocol is consolidated.
       name == :impl_for and Beam.protocol?(state.beam, module) ->
@@ -1190,7 +1206,23 @@ defmodule Ineffective.Call do
     end
   end
 
-  # Adds declared effects to a function without a summary, which would have them already.
+  # Calls a function without a summary, which would already have the declared effects.
+  defp without_summary(state, id, args, call) do
+    {effects, value, state} = state |> call.(args) |> declare(id)
+    {_effects, handled} = Declaration.get(state.declared, state.beam, id)
+
+    if Effects.only_marks(handled) == [] do
+      {effects, value, state}
+    else
+      # Which effects are those of the arguments can be seen by calling it with parameters first.
+      params = for {_, index} <- Enum.with_index(args), do: Value.param(index)
+      {latent, _value, state} = state |> call.(params) |> declare(id)
+      summary = %{effects: locate(latent, {nil, 0}), value: Value.none()}
+      {instantiated, _value, state} = instantiate(state, id, summary, args)
+      {Effects.join(effects, Effects.only_during(instantiated)), value, state}
+    end
+  end
+
   defp declare({effects, value, state}, id) do
     declaration = Declaration.get(state.declared, state.beam, id)
     {Declaration.apply_to(effects, declaration, [{@here, id}]), value, state}

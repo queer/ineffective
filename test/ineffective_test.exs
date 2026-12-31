@@ -607,6 +607,39 @@ defmodule IneffectiveTest do
       assert without_raise(effects(code, others)) == [:io]
     end
 
+    test "are not affected by implementations for other types" do
+      code = """
+      def run(x), do: x |> Enum.map(fn {k, v} -> "\#{k}\#{v.a}" end) |> Enum.join()
+      """
+
+      others =
+        Enum.map_join(1..50, "\n", fn index ->
+          """
+          defmodule Other#{index} do
+            defstruct [:a]
+            defimpl String.Chars, do: def to_string(_), do: :erlang.halt()
+            defimpl Enumerable do
+              def reduce(_, _, _), do: :erlang.halt()
+              def count(_), do: :erlang.halt()
+              def member?(_, _), do: :erlang.halt()
+              def slice(_), do: :erlang.halt()
+            end
+          end
+          """
+        end)
+
+      id = {Sample, :run, 1}
+
+      [alone, together] =
+        for others <- ["", others] do
+          modules = compile("defmodule Sample do\n#{code}\nend\n#{others}")
+          Ineffective.infer([id], options(modules))[id]
+        end
+
+      assert alone == together
+      assert map_size(alone.latent) > 0
+    end
+
     test "fall back to Any" do
       others = """
       defprotocol Any1 do

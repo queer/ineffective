@@ -183,6 +183,10 @@ defmodule Ineffective.Effects do
     %{effects | labels: Map.reject(effects.labels, &match?({{:during, _, _}, _}, &1))}
   end
 
+  @doc "Leaves only the effects of callbacks which are given to functions with a rule for them."
+  def only_during(effects),
+    do: %{none() | labels: Map.filter(effects.labels, &match?({{:during, _, _}, _}, &1))}
+
   @doc "The effects of callbacks which are given to functions with a rule for them."
   @spec during(t) :: [{rule :: String.t(), label, origin}]
   def during(effects),

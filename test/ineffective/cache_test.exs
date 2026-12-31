@@ -79,6 +79,7 @@ defmodule Ineffective.CacheTest do
   test "changed assumptions are noticed", %{path: path} do
     check(@code, path)
     assert check(@code, path, assume: [{"String.upcase/1", [:io]}]) == [{{App, :run, 1}, :io}]
+    assert check(@code, path, assume: [{"String.upcase/1", []}]) == []
   end
 
   test "changed declarations are noticed", %{path: path} do
