@@ -94,6 +94,7 @@ defmodule Ineffective.Core do
   def lower(core, module?) do
     module = core |> :cerl.module_name() |> :cerl.concrete()
     {core, _} = :cerl_trees.label(core)
+    field_access = field_access()
 
     for {var, fun} <- :cerl.module_defs(core), reduce: %{} do
       functions ->
@@ -109,7 +110,8 @@ defmodule Ineffective.Core do
           # What variables are called here, and how often their names were bound, see `bind/2`.
           names: %{},
           bound: %{},
-          module?: module?
+          module?: module?,
+          field_access: field_access
         }
 
         lift({module, name, arity}, [], fun, scope, functions)
@@ -128,10 +130,7 @@ defmodule Ineffective.Core do
     call = {{:., [], [module, name]}, [], args}
     quoted = {:fn, [], [{:->, [], [args, call]}]}
 
-    {{:fun, _, {:clauses, clauses}}, _warnings} =
-      Code.with_diagnostics(fn ->
-        quoted |> :elixir.quoted_to_erl(Code.env_for_eval([])) |> elem(0)
-      end)
+    {:fun, _, {:clauses, clauses}} = translate(quoted)
 
     forms = [
       {:attribute, 0, :module, __MODULE__},
@@ -152,6 +151,28 @@ defmodule Ineffective.Core do
       called -> called
     end
   end
+
+  # The function which the compiler calls for `x.y` if `x` is no map with such a key.
+  defp field_access do
+    calls = quote(do: fn x -> x.y end) |> translate() |> remote_calls()
+    Enum.find_value(calls, fn {id, args} -> match?([_x, {:atom, _, :y}], args) && id end)
+  end
+
+  defp translate(quoted) do
+    {form, _warnings} =
+      Code.with_diagnostics(fn ->
+        quoted |> :elixir.quoted_to_erl(Code.env_for_eval([])) |> elem(0)
+      end)
+
+    form
+  end
+
+  defp remote_calls({:call, _, {:remote, _, {:atom, _, module}, {:atom, _, name}}, args}),
+    do: [{{module, name}, args} | remote_calls(args)]
+
+  defp remote_calls(form) when is_tuple(form), do: form |> Tuple.to_list() |> remote_calls()
+  defp remote_calls([form | forms]), do: remote_calls(form) ++ remote_calls(forms)
+  defp remote_calls(_other), do: []
 
   defp called(node, id) do
     case :cerl.type(node) do
@@ -522,12 +543,9 @@ defmodule Ineffective.Core do
           _ -> {{:call, scope.site, module, name, args}, acc}
         end
 
-      # How the compiler translates `x.y` if `x` is no map with such a key, and `x.y()` if it is.
-      {{{:ok, :elixir_erl_pass}, {:ok, :no_parens_remote}}, [_module, _name]} ->
+      {{{:ok, module}, {:ok, name}}, [_module, _name]}
+      when {module, name} == scope.field_access ->
         {{:primop, scope.site, :module_field, args}, acc}
-
-      {{{:ok, :elixir_erl_pass}, {:ok, :parens_map_field}}, [_name, _value]} ->
-        {List.last(args), acc}
 
       _ ->
         {{:call, scope.site, module, name, args}, acc}
