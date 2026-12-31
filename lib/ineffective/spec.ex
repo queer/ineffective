@@ -138,8 +138,8 @@ defmodule Ineffective.Spec do
 
   defp types(beam, module) do
     Beam.memoize(beam, {:types, module}, fn ->
-      for {:attribute, _, kind, {name, type, params}} when kind in [:type, :typep, :opaque] <-
-            Beam.forms(beam, module),
+      for {:attribute, _, kind, {name, type, params}}
+          when kind in [:type, :typep, :opaque, :nominal] <- Beam.forms(beam, module),
           into: %{},
           do: {{name, length(params)}, type}
     end)

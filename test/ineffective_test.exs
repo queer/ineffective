@@ -980,6 +980,12 @@ defmodule IneffectiveTest do
     end
   end
 
+  test "nominal types are followed" do
+    # `:erl_anno.line/1` returns a `line()`, which is nominal since OTP 28, so not a function.
+    code = "def run, do: :erl_anno.line(hd(:ets.tab2list(:a))).()"
+    assert without_raise(effects(code)) == [:state]
+  end
+
   describe "generated functions" do
     test "of an unknown module are those of any module that has them" do
       schema = "defmodule Schema do\ndef __unusual__(x), do: :erlang.display(x)\nend"
