@@ -370,8 +370,10 @@ defmodule Ineffective.Beam do
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
       attributes = for form when elem(form, 0) == :attribute <- forms, do: form
 
+      field_access = memoize(beam, :field_access, &Core.field_access/0)
+
       functions =
-        for {id, function} <- Core.lower(core, &exists?(beam, &1)),
+        for {id, function} <- Core.lower(core, &exists?(beam, &1), field_access),
             do: {{:function, id}, function}
 
       exports = for {name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}

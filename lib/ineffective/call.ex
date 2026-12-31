@@ -971,21 +971,40 @@ defmodule Ineffective.Call do
   end
 
   defp call_all(state, closure, ids) do
-    ids
-    |> Enum.reject(&is_map_key(closure.called, &1))
-    |> Enum.reduce({closure, state}, fn id, {closure, state} ->
-      {summary, state} = summary(state, {:reach, id})
+    {summaries, state} =
+      ids
+      |> Enum.reject(&is_map_key(closure.called, &1))
+      |> Enum.map_reduce(state, fn id, state ->
+        {summary, state} = summary(state, {:reach, id})
+        {sets, lasting} = Memo.sets(state.lasting, {:reach, id}, fn -> passed_sets(summary) end)
+        {{id, summary.effects, sets}, %{state | lasting: lasting}}
+      end)
 
-      [returned, passed_on] =
-        for index <- 0..1, do: Value.capabilities(Value.project(summary.value, {:elem, index}))
+    # Most functions pass on the same as others do.
+    [returned, passed_on] =
+      for index <- 0..1 do
+        for {_, _, sets} <- summaries,
+            {number, set} <- [elem(sets, index)],
+            into: %{},
+            do: {number, set}
+      end
 
-      {%{
-         closure
-         | called: Map.put(closure.called, id, summary.effects),
-           returned: MapSet.union(closure.returned, returned),
-           given: closure.given |> MapSet.union(returned) |> MapSet.union(passed_on)
-       }, state}
-    end)
+    returned = unite(MapSet.new(), returned)
+
+    {%{
+       closure
+       | called: for({id, effects, _} <- summaries, into: closure.called, do: {id, effects}),
+         returned: MapSet.union(closure.returned, returned),
+         given: closure.given |> MapSet.union(returned) |> unite(passed_on)
+     }, state}
+  end
+
+  defp unite(set, numbered),
+    do: Enum.reduce(numbered, set, fn {_, more}, set -> MapSet.union(set, more) end)
+
+  # What a function returns and what it passes on, see `reach_summary/2`.
+  defp passed_sets(summary) do
+    for index <- 0..1, do: summary.value |> Value.project({:elem, index}) |> Value.capabilities()
   end
 
   # How the functions called so far use what they captured or are given, with arguments and origin.
@@ -1328,11 +1347,13 @@ defmodule Ineffective.Call do
         else: Value.opaque([:dynamic])
 
     value = Spec.result(state.beam, id, unknown)
-    {effects, _, state} = runs(state, Native.runs(id), args)
+    runs = Native.runs(id)
+    {effects, _, state} = runs(state, runs, args)
 
-    # A function that is stored or sent may be called by whoever finds it.
+    # A function that is stored or sent may be called by whoever finds it. If this calls a function,
+    # its arguments are not given to anybody else.
     {reached, _, state} =
-      if labels == [] and name not in @serialize,
+      if runs != nil or (labels == [] and name not in @serialize),
         do: nothing(state),
         else: reach_known(state, given(args))
 
@@ -1407,7 +1428,7 @@ defmodule Ineffective.Call do
     # Such as the specification of a child returned by its module.
     named =
       MapSet.filter(capabilities, fn capability ->
-        match?({:mfa, _, _, _}, capability) or match?({:returned, _, {:remote, _}}, capability)
+        match?({:mfa, _, _, _}, capability) or match?({:returned, _, {:remote, _, _}}, capability)
       end)
 
     {reached, _value, state} = reach(state, available, MapSet.new())
@@ -1704,15 +1725,16 @@ defmodule Ineffective.Call do
   end
 
   # A known module only matters if it has such a function. Then it is known what returned the value.
-  defp answers(state, {:remote, name}) do
+  defp answers(state, {:remote, name, arity}) do
     # Few modules have such a function, but there may be hundreds of capabilities.
     answers =
-      Beam.memoize(state.beam, {:answers, name}, fn ->
-        for function <- [:"$handle_undefined_function", name],
+      Beam.memoize(state.beam, {:answers, name, arity}, fn ->
+        for {function, arity} <- [{:"$handle_undefined_function", 2}, {name, arity}],
             {module, arities} <- Beam.exporters(state.beam, function),
+            arity in arities,
             kind <- [:module, :struct],
             into: Map.new([:dynamic, :atom, :struct], &{&1, @anything}) do
-          results = [:results | for(arity <- arities, do: {:fun, {module, function, arity}})]
+          results = [:results, {:fun, {module, function, arity}}]
           {{kind, module}, if(Beam.readable?(state.beam, module), do: results, else: @anything)}
         end
       end)

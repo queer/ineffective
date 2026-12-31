@@ -8,11 +8,14 @@ defmodule Ineffective.Memo do
 
   There are two generations of outcomes. Once the recent one is full it replaces the old one, whose
   remaining outcomes are forgotten. Using an old outcome makes it a recent one.
+
+  It also keeps sets which are computed from a summary. Those of many summaries are equal, which
+  is known without comparing them, as they are numbered.
   """
 
   @max_recent 1_000
 
-  defstruct recent: %{}, old: %{}, now: 0, changed: %{}
+  defstruct recent: %{}, old: %{}, now: 0, changed: %{}, sets: %{}, numbers: %{}
 
   @type t :: %__MODULE__{}
 
@@ -44,6 +47,34 @@ defmodule Ineffective.Memo do
   @spec changed(t, term) :: t
   def changed(memo, summary) do
     now = memo.now + 1
-    %{memo | now: now, changed: Map.put(memo.changed, summary, now)}
+
+    %{
+      memo
+      | now: now,
+        changed: Map.put(memo.changed, summary, now),
+        sets: Map.delete(memo.sets, summary)
+    }
+  end
+
+  @doc "Returns a tuple of the sets computed from a summary, each as `{number, set}`."
+  @spec sets(t, term, (-> [MapSet.t()])) :: {tuple, t}
+  def sets(memo, summary, compute) do
+    case memo.sets do
+      %{^summary => sets} ->
+        {sets, memo}
+
+      %{} ->
+        {sets, numbers} = Enum.map_reduce(compute.(), memo.numbers, &number/2)
+        sets = List.to_tuple(sets)
+        {sets, %{memo | sets: Map.put(memo.sets, summary, sets), numbers: numbers}}
+    end
+  end
+
+  # Returns the known set, so that there is only one of them in memory.
+  defp number(set, numbers) do
+    case numbers do
+      %{^set => numbered} -> {numbered, numbers}
+      %{} -> {{map_size(numbers), set}, Map.put(numbers, set, {map_size(numbers), set})}
+    end
   end
 end

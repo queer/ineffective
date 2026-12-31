@@ -13,7 +13,7 @@ defmodule Ineffective.Cache do
 
   alias Ineffective.{Beam, Solver}
 
-  @version 5
+  @version 6
 
   @doc "Returns the summaries stored in a file that are still valid."
   @spec load(Path.t(), Beam.t(), [module], term) :: Solver.summaries()

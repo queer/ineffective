@@ -48,7 +48,8 @@ defmodule Ineffective.Value do
       :atom           an unknown atom, which may name any module
       :struct         the name of an unknown struct
       {:param, index} whatever can be reached through a parameter
-      {:returned, index, op}  whatever `op` returns if it calls a module reached through a parameter
+      {:returned, index, op}  whatever `op` returns if it calls a module reached through a parameter,
+                      such as `{:remote, name, arity}`
       :dynamic        anything found in a message or in state, or data
       :function       a function which got here in another way, but is not known
       :results        whatever the functions among the capabilities return
@@ -572,7 +573,8 @@ defmodule Ineffective.Value do
         MapSet.put(union([head | args], binders), :results)
 
       # The callee is only known by name, so nothing is known about what it returns.
-      {{:sym, {:result, op, head}, _}, _args} ->
+      {{:sym, {:result, op, head}, _}, args} ->
+        op = with {:remote, name} <- op, do: {:remote, name, length(args)}
         head |> capabilities(binders) |> returned(op)
 
       {{:rec, key, _}, []} ->
@@ -835,6 +837,20 @@ defmodule Ineffective.Value do
   def normalize(value, 1, _max_size), do: flatten(value)
 
   def normalize(value, depth, max_size) do
+    if small?(value), do: value, else: limit_size(value, depth, max_size)
+  end
+
+  # Whether there obviously is nothing to do.
+  defp small?(value) when map_size(value) == 0, do: true
+
+  defp small?(value) when map_size(value) == 1 do
+    [{key, payload}] = Map.to_list(value)
+    flat?(key, payload)
+  end
+
+  defp small?(_value), do: false
+
+  defp limit_size(value, depth, max_size) do
     limited = limit(value, depth, %{})
     share = div(max_size, max(parts(limited), 1))
 

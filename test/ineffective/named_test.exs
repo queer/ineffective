@@ -115,11 +115,31 @@ defmodule Ineffective.NamedTest do
     assert :pay in infer("def run, do: :timer.apply_after(1, Provider, :pay, [])")
   end
 
+  test "are given nothing but their arguments when a process runs them" do
+    assert :pay in infer("def run, do: spawn(Provider, :pay, [])")
+    refute :pay in infer("def run, do: spawn(Provider, :free, [&Provider.pay/0, 1])")
+  end
+
   test "are plain data in a message if they are not known" do
     refute :dynamic in infer("def run, do: send(self(), {Process.get(:m), :pay, []})")
     # The name of a table looks like one of a module.
     labels = infer("def run, do: :ets.insert(:table, {MyApp.Table, :pay, [1]})")
     refute :unavailable in labels
+  end
+
+  test "results of a given module are those of the function with as many parameters" do
+    others = """
+    defmodule Maker do
+      def make(_), do: &Provider.pay/0
+      def make(_, _), do: &Provider.free/2
+    end
+    """
+
+    given = "def give(m, x), do: Repo.tx({:ok, [x: %{y: {1, [m.make(1, 2)]}}]})"
+    one = "def give(m, x), do: Repo.tx({:ok, [x: %{y: {1, [m.make(x)]}}]})"
+
+    refute :pay in infer("def run, do: give(Sample.Maker, 1)\n#{given}\n#{others}")
+    assert :pay in infer("def run, do: give(Sample.Maker, 1)\n#{one}\n#{others}")
   end
 
   describe "supervisors" do

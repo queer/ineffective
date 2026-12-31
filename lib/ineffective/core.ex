@@ -93,12 +93,15 @@ defmodule Ineffective.Core do
           site: site
         }
 
-  @doc "Lowers all functions of a Core Erlang module. `module?` tells whether an atom names one."
-  @spec lower(:cerl.c_module(), (atom -> boolean)) :: %{id => function_ir}
-  def lower(core, module?) do
+  @doc """
+  Lowers all functions of a Core Erlang module.
+
+  `module?` tells whether an atom names one. `field_access` is what `field_access/0` returns.
+  """
+  @spec lower(:cerl.c_module(), (atom -> boolean), mfa) :: %{id => function_ir}
+  def lower(core, module?, field_access) do
     module = core |> :cerl.module_name() |> :cerl.concrete()
     {core, _} = :cerl_trees.label(core)
-    field_access = field_access()
 
     for {var, fun} <- :cerl.module_defs(core), reduce: %{} do
       functions ->
@@ -156,8 +159,9 @@ defmodule Ineffective.Core do
     end
   end
 
-  # The function which the compiler calls for `x.y` if `x` is no map with such a key.
-  defp field_access do
+  @doc "The function which the compiler calls for `x.y` if `x` is no map with such a key."
+  @spec field_access :: mfa
+  def field_access do
     calls = quote(do: fn x -> x.y end) |> translate() |> remote_calls()
     Enum.find_value(calls, fn {id, args} -> match?([_x, {:atom, _, :y}], args) && id end)
   end
@@ -309,11 +313,11 @@ defmodule Ineffective.Core do
   defp compared(subject, clauses, indices) do
     subjects = with {:values, subjects} <- subject, do: subjects, else: (_ -> [subject])
 
-    for {{:var, name}, position} <- Enum.with_index(subjects),
+    columns = Enum.zip_with(for({patterns, _, _} <- clauses, do: patterns), & &1)
+
+    for {{:var, name}, patterns} <- Enum.zip(subjects, columns),
         is_map_key(indices, name),
-        do:
-          {indices[name],
-           Enum.map(clauses, fn {patterns, _, _} -> Enum.at(patterns, position) end)}
+        do: {indices[name], patterns}
   end
 
   defp pattern_type({:var, _}), do: nil
