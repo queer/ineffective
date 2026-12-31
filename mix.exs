@@ -5,7 +5,7 @@ defmodule Ineffective.MixProject do
     [
       app: :ineffective,
       version: "0.1.0",
-      elixir: "~> 1.18",
+      elixir: "~> 1.20",
       description: "Compile-time effect inference and checking for unmodified Elixir code",
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: []

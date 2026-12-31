@@ -29,6 +29,9 @@ error: Shop.Pricing.label/1 has the effect :fs, which is denied by the rule for 
   ...
 ```
 
+It needs Elixir 1.20 or later, with Erlang/OTP 27, 28 or 29. See [Limits](#limits) for what results
+rely on and what is not found.
+
 To see effects without a policy:
 
 ```
@@ -110,13 +113,33 @@ denied everywhere but in the module of `lock/1`, other modules can only use it i
 @effect :in_transaction
 def lock(account), do: ...
 
-@handles :in_transaction
+@handles_in_process :in_transaction
 def transaction(fun), do: Shop.Repo.transaction(fun)
 ```
+
+A transaction belongs to the process which opened it, so a process started by `fun` still has the
+effect, unless it opens its own. `@handles` is for effects which are taken care of in any process.
 
 `use Ineffective` is only needed in modules which declare something. It leaves nothing to run, but
 the library has to be there in every environment the project is compiled in. See
 `Ineffective.Declaration` for details.
+
+## Rules for callbacks
+
+A function given to another one may have to be more careful than the code around it. This denies
+charging a customer while a transaction is open, but not before or after that:
+
+```elixir
+rules: [
+  {"Shop.Repo.transaction/1", callbacks: [deny: [:billing]]}
+]
+```
+
+It applies wherever the project calls this function, also if the callback was passed through others.
+Each number of arguments needs a rule of its own: `transaction/2` is another function.
+
+This is about what runs inside of a callback, not about order. That something happens only once, or
+only after something else has succeeded, cannot be checked.
 
 ## What is followed
 
@@ -171,10 +194,18 @@ ineffective: [
     {"IO.warn/1", [:io]},
     {"IO.warn/2", [:io]},
     # A library which decides at run time what to call.
-    {"Shop.Repo", [:net, :raise]}
+    {"Shop.Repo", [:net, :raise]},
+    # A function which works with data and calls nothing it is given.
+    {"Shop.Native.hash/1", [], leaf: true}
   ]
 ]
 ```
+
+Functions given to an assumed one count as called, so `Shop.Repo.transaction(fun)` still has the
+effects of `fun`. With `leaf: true` they are ignored, as they are for the defaults. **If that is
+wrong, their effects are missed**, and a new version of a library can make it wrong.
+
+An assumption is about calls. If the function belongs to the project, its own code is still checked.
 
 To infer everything, turn the defaults off. Expect many more effects, above all `:dynamic`:
 
@@ -185,8 +216,6 @@ ineffective: [
 ]
 ```
 
-Functions with assumed effects are taken not to call functions they are given.
-
 ## Limits
 
 A result is wrong if one of these does not hold:
@@ -196,7 +225,7 @@ A result is wrong if one of these does not hold:
 - All code is there when checking. A module or an implementation of a protocol which is added later
   may do anything.
 - Declarations and assumptions are right: a function has the effects declared for it, and takes care
-  of those it `@handles`.
+  of those it `@handles`. One with `@handles_in_process` calls what it is given in the same process.
 - A map with a key `__struct__` is a struct.
 - `x.y` reads a field unless `x` is known to be a module. Calling a function like this, without
   parentheses, is deprecated.
@@ -209,12 +238,15 @@ Messages and state separate those who write from those who read:
   function found that way is only a `:hook`.
 - What a process does in response to a message is not attributed to the sender. `GenServer.call/2`
   only has the effects of talking to a process, such as `:message`.
+- A module, name and arguments given to a function with assumed effects are plain data as well. What
+  they stand for is missed, unlike a function such as `&Mod.fun/1`.
 - A module, name and arguments in a message are plain data, so calling them is `:dynamic`. This is how
   supervisors start children and how tasks and agents run functions, which makes starting these
   `:dynamic` as well.
 
 Also:
 
+- Effects are a set. Their order, how often they happen and under which condition is not known.
 - Failures any expression can have are not tracked, such as a failed match. Those raised by code are,
   so many functions of the standard library have the effect `:raise`.
 - Macros are not checked, but the code they generate is.

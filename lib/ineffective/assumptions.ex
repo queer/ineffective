@@ -68,7 +68,7 @@ defmodule Ineffective.Assumptions do
     * Callers have these effects, and nothing is inferred from the code of the function, or of
       what it calls.
     * Functions it is given count as called, as nobody knows what it does with them. This may
-      happen in another process, so `@handles_in_process` does not apply to them.
+      happen in another process, unless the function is declared with `:handles_in_process`.
     * What it returns is only known from its typespec. Calling a function found there is a `:hook`.
 
   With `{pattern, effects, leaf: true}`, it calls nothing that it is given, and returns no functions

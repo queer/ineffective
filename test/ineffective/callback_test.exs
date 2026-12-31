@@ -157,6 +157,16 @@ defmodule Ineffective.CallbackTest do
     assert violations(code) == [one: :provider, two: :provider]
   end
 
+  test "of deferred work count where it is run" do
+    code = """
+    def build, do: [first: fn -> 1 end, second: fn -> Provider.call() end]
+    def run, do: Repo.transaction(fn -> Enum.each(build(), fn {_, step} -> step.() end) end)
+    def outside, do: Enum.each(build(), fn {_, step} -> step.() end)
+    """
+
+    assert violations(code) == [run: :provider]
+  end
+
   test "rules for callbacks do not change others" do
     rules = [{"Repo.transaction/1", deny: [:provider], callbacks: [deny: [:io]]}]
     assert violations("def run, do: Repo.transaction(&Provider.call/0)", rules) == []

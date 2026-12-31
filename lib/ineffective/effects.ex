@@ -96,14 +96,15 @@ defmodule Ineffective.Effects do
     # Which types a function raises that is not known yet cannot be told apart.
     outer = Enum.reject(handled, &match?({:raise, _}, &1))
 
-    latent =
-      for {{op, head, inner}, payload} <- effects.latent, reduce: none() do
-        acc ->
-          key = {op, head, around(inner, outer)}
-          join(acc, %{labels: %{}, latent: %{key => payload}})
-      end
-
+    latent = handle_latent(effects, &around(&1, outer))
     %{latent | labels: handle_labels(effects.labels, handled)}
+  end
+
+  # Calls which only differed in what is handled become the same.
+  defp handle_latent(effects, fun) do
+    for {{op, head, handled}, payload} <- effects.latent, reduce: none() do
+      acc -> join(acc, %{labels: %{}, latent: %{{op, head, fun.(handled)} => payload}})
+    end
   end
 
   @doc """
@@ -113,9 +114,22 @@ defmodule Ineffective.Effects do
   @spec mark(t, [mark]) :: t
   def mark(effects, marks), do: handle(effects, marks)
 
-  @doc "The same, but only for the effects of functions which are given as arguments."
-  @spec mark_latent(t, [mark]) :: t
-  def mark_latent(effects, marks), do: %{mark(effects, marks) | labels: effects.labels}
+  @doc """
+  Applies the declaration of a function to its effects.
+
+  Marks, and what is handled in the same process, are about functions given as arguments. A
+  declaration vouches for the process in which these are called, but not for what they do.
+  """
+  @spec declare(t, [handled]) :: t
+  def declare(effects, handled) do
+    {of_arguments, everywhere} = Enum.split_with(handled, &is_tuple/1)
+    effects = handle(effects, everywhere)
+
+    latent = handle_latent(effects, &Enum.sort(Enum.uniq(of_arguments ++ &1)))
+    %{latent | labels: handle_labels(effects.labels, in_process(handled))}
+  end
+
+  defp in_process(handled), do: Enum.filter(handled, &match?({:in_process, _}, &1))
 
   @doc "Marks everything as happening in another process, or maybe doing so."
   def elsewhere(effects), do: mark(effects, [@elsewhere])
@@ -130,6 +144,17 @@ defmodule Ineffective.Effects do
     effects.latent
     |> Enum.flat_map(fn {{_, _, handled}, _} -> only_marks(handled) end)
     |> Enum.uniq()
+  end
+
+  @doc """
+  What is handled if it is forgotten which latent effect is which: only what all of them have in
+  common, but the marks of any.
+  """
+  @spec common_handled(Enumerable.t({key, term})) :: [handled]
+  def common_handled(latent) do
+    all = for {{_, _, handled}, _} <- latent, do: handled
+    common = Enum.reduce(all, fn left, right -> Enum.filter(left, &(&1 in right)) end)
+    Enum.sort(Enum.uniq(common ++ marks(%{latent: latent})))
   end
 
   @doc "Leaves out what is handled."
@@ -183,10 +208,6 @@ defmodule Ineffective.Effects do
     %{effects | labels: Map.reject(effects.labels, &match?({{:during, _, _}, _}, &1))}
   end
 
-  @doc "Leaves only the effects of callbacks which are given to functions with a rule for them."
-  def only_during(effects),
-    do: %{none() | labels: Map.filter(effects.labels, &match?({{:during, _, _}, _}, &1))}
-
   @doc "The effects of callbacks which are given to functions with a rule for them."
   @spec during(t) :: [{rule :: String.t(), label, origin}]
   def during(effects),
@@ -234,12 +255,7 @@ defmodule Ineffective.Effects do
   end
 
   defp merge_group(op, head, group) do
-    handled =
-      group
-      |> Enum.map(fn {{_, _, handled}, _} -> handled end)
-      |> Enum.reduce(fn left, right -> Enum.filter(left, &(&1 in right)) end)
-
-    key = {op, head, around(handled, marks(%{latent: group}))}
+    key = {op, head, common_handled(group)}
 
     group
     |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)

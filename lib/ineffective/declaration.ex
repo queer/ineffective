@@ -54,32 +54,31 @@ defmodule Ineffective.Declaration do
   A function may take care of an effect, so that its callers do not have it anymore. This includes
   the effects of functions it is given:
 
-      @handles :in_transaction
-      def transaction(fun), do: Repo.transaction(fun)
-
-  Now everything with the effect `:in_transaction` must be called in a transaction, if it is denied
-  elsewhere. In the configuration, this is `handles: [in_transaction: ["Shop.Repo.transact/2"]]`.
-  In Erlang, handled effects are the last element of the attribute.
-
-  Any effect can be handled, unless it stands for unknown ones, like `:dynamic`. That it really is
-  taken care of cannot be verified, so this is as much a matter of trust as `:assume`.
-
-  ### Other processes
-
-  `@handles` promises to take care of an effect wherever it happens, even in a process which is
-  started by a function that is given, and even if this process lives longer than the call. A
-  database transaction does not do that: it belongs to the process which opened it. So the example
-  above should be
-
       @handles_in_process :in_transaction
       def transaction(fun), do: Repo.transaction(fun)
 
-  Now the effect is only handled in the process which calls the function. It is still there for a
-  function which runs in another process, or may do so because it is sent in a message, stored
-  somewhere, or given to code which is not known. Such a process has to open its own transaction.
+  Now everything with the effect `:in_transaction` must be called in a transaction, if it is denied
+  elsewhere.
 
-  This is available for effects of a project's own. In the configuration, it is the option
-  `:handles_in_process`. In Erlang, it is written as `{in_process, in_transaction}`.
+  A transaction belongs to the process which opened it, so the effect is only handled there. If the
+  function that is given starts another process, sends a message, stores a function or calls unknown
+  code, the effects of what it passes on are still there. That process has to open its own
+  transaction.
+
+  `@handles` is for what is taken care of in any process, even in one that lives longer than the
+  call, such as an effect which is only a problem without the configuration made by a function.
+
+  Both are a matter of trust, as much as `:assume`. That an effect really is taken care of cannot be
+  verified. `@handles_in_process` also vouches for the function itself: that it calls what it is given
+  in the same process, even if this cannot be seen because the code of a database library is too
+  dynamic, or has assumed effects.
+
+  `@handles` works for all effects but those which stand for unknown ones, like `:dynamic`.
+  `@handles_in_process` is only available for effects of a project's own.
+
+  In the configuration, these are the options `:handles` and `:handles_in_process`, as in
+  `handles_in_process: [in_transaction: ["Shop.Repo.transact/2"]]`. In Erlang, handled effects are the
+  last element of the attribute, with `{in_process, in_transaction}` for the latter.
   """
 
   alias Ineffective.{Beam, Core, Effects, Native, Policy}
@@ -261,11 +260,8 @@ defmodule Ineffective.Declaration do
   @doc "Applies a declaration to the inferred effects of a function."
   @spec apply_to(Effects.t(), {effects, handled}, Effects.origin()) :: Effects.t()
   def apply_to(inferred, {effects, handled}, origin) do
-    marks = Effects.only_marks(handled)
-
     inferred
-    |> Effects.handle(handled -- marks)
-    |> Effects.mark_latent(marks)
+    |> Effects.declare(handled)
     |> Effects.join(%{Effects.none() | labels: Map.new(effects, &{&1, origin})})
   end
 

@@ -112,6 +112,48 @@ defmodule Ineffective.ProcessTest do
     assert unhandled?("spawn(fn -> Repo.transaction(fn -> spawn(&Repo.lock/0) end) end)")
   end
 
+  test "a handler is trusted to call what it is given in the same process" do
+    others = """
+    @handles_in_process :in_transaction
+    def tx(f), do: (send(self(), f); f.(); spawn(fn -> Repo.lock() end) && 1)
+    """
+
+    # The process it starts by itself is a different matter.
+    assert unhandled?("tx(fn -> 1 end)", "use Ineffective\n" <> others)
+    others = String.replace(others, "Repo.lock()", "1")
+    refute unhandled?("tx(&Repo.lock/0)", "use Ineffective\n" <> others)
+    assert unhandled?("tx(fn -> spawn(&Repo.lock/0) end)", "use Ineffective\n" <> others)
+  end
+
+  test "a handler is trusted even if it is too dynamic to follow" do
+    others = """
+    use Ineffective
+    @handles_in_process :in_transaction
+    def tx(f, run) do
+      apply(:ets.first(:a), :ets.first(:a), [1])
+      run.(fn g -> spawn(g) end)
+      f.()
+    end
+    """
+
+    refute unhandled?("tx(&Repo.lock/0, & &1)", others)
+    assert unhandled?("tx(fn -> spawn(&Repo.lock/0) end, & &1)", others)
+  end
+
+  test "are handled by functions which also call unknown code" do
+    others = """
+    def tx(f), do: (apply(:ets.first(:a), :ets.first(:a), [1]); Repo.transaction(f))
+    def any(f), do: (apply(:ets.first(:a), :ets.first(:a), [1]); Repo.anywhere(f))
+    def both(f, g), do: (tx(f); g.())
+    """
+
+    refute unhandled?("tx(&Repo.lock/0)", others)
+    assert unhandled?("tx(fn -> spawn(&Repo.lock/0) end)", others)
+    refute unhandled?("any(fn -> spawn(&Repo.lock/0) end)", others)
+    assert unhandled?("both(&Repo.lock/0, &Repo.lock/0)", others)
+    assert unhandled?("both(fn -> 1 end, &Repo.lock/0)", others)
+  end
+
   test "code which is not known could be in any process" do
     assert unhandled?("Repo.transaction(fn -> Missing.run(&Repo.lock/0) end)")
 
@@ -147,6 +189,19 @@ defmodule Ineffective.ProcessTest do
     ]
 
     effects = Ineffective.infer(ids, options(modules, options))
+    refute is_map_key(effects[{Sample, :here, 0}].labels, :in_transaction)
+    assert is_map_key(effects[{Sample, :child, 0}].labels, :in_transaction)
+
+    # What Elixir code leaves in the module is the same as the attribute in Erlang.
+    attributes = """
+    defmodule Repo do
+      Module.register_attribute(__MODULE__, :ineffective, persist: true, accumulate: true)
+      @ineffective {{:lock, 0}, [:in_transaction], []}
+      @ineffective {{:transaction, 1}, [], [in_process: :in_transaction]}
+    """
+
+    code = String.replace(code, "defmodule Repo do\n", attributes)
+    effects = Ineffective.infer(ids, options(compile(code)))
     refute is_map_key(effects[{Sample, :here, 0}].labels, :in_transaction)
     assert is_map_key(effects[{Sample, :child, 0}].labels, :in_transaction)
 

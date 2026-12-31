@@ -122,6 +122,8 @@ defmodule Ineffective.Solver do
     effects = Effects.join(previous.effects, effects)
     crowded = Call.crowded(effects, Map.get(solver.crowded, key, MapSet.new()))
     {effects, %{depends: depends, lasting: lasting}} = Call.limit_latent(state, effects, crowded)
+    # Limiting forgets details, but not what is declared.
+    effects = declare(state, key, effects)
 
     solver =
       %{solver | lasting: lasting, crowded: Map.put(solver.crowded, key, crowded)}
@@ -191,10 +193,20 @@ defmodule Ineffective.Solver do
   defp summarize(state, id), do: summarize(state, id, %{})
 
   defp summarize(state, id, selection) do
-    function = Beam.function(state.beam, id)
-    {effects, value, state} = Eval.summary(state, function, selection)
-    declaration = Declaration.get(state.declared, state.beam, id)
-    effects = Declaration.apply_to(effects, declaration, [{function.site, :declared}])
-    {effects, value, state}
+    Eval.summary(state, Beam.function(state.beam, id), selection)
   end
+
+  defp declare(state, {:variant, id, _selection}, effects), do: declare(state, id, effects)
+
+  defp declare(_state, {kind, _, _}, effects)
+       when kind in [:any_module, :any_struct, :any_function],
+       do: effects
+
+  defp declare(state, {_, _, _} = id, effects) do
+    %{site: site} = Beam.function(state.beam, id)
+    declaration = Declaration.get(state.declared, state.beam, id)
+    Declaration.apply_to(effects, declaration, [{site, :declared}])
+  end
+
+  defp declare(_state, {:reach, _key}, effects), do: effects
 end

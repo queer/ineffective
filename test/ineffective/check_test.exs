@@ -48,6 +48,47 @@ defmodule Ineffective.CheckTest do
     assert check(rules, assume: [{"Shop.Prices", []}]) == []
   end
 
+  test "explains effects of what is passed on by a function with unknown effects" do
+    code = """
+    defmodule Shop do
+      def run(f) do
+        apply(:ets.first(:a), :ets.first(:a), [1])
+        f.(fn -> :erlang.halt() end)
+      end
+      def through(f), do: run(f)
+    end
+    """
+
+    rules = [{"Shop", deny: [:os], allow: [:dynamic]}]
+    [violation] = Ineffective.check([Shop], rules, options(compile(code)))
+    assert %{function: {Shop, :run, 1}, effect: :os, site: {"sample.ex", 4}} = violation
+
+    assert Ineffective.Report.explain(violation.function, violation.origin) =~
+             "calls :erlang.halt/0 (sample.ex:4)"
+  end
+
+  test "an effect with two origins is reported until both are gone" do
+    check = fn body ->
+      code = """
+      defmodule Shop do
+        def run do
+          #{body}
+        end
+        def audit, do: :erlang.display(1)
+      end
+      """
+
+      rules = [{"Shop", deny: [:io]}, {"Shop.audit/0", allow: [:io]}]
+      for v <- Ineffective.check([Shop], rules, options(compile(code))), do: v.function
+    end
+
+    run = {Shop, :run, 0}
+    assert check.("audit(); :erlang.display(2)") == [run]
+    assert check.("audit()") == [run]
+    assert check.(":erlang.display(2)") == [run]
+    assert check.(":ok") == []
+  end
+
   test "explains violations" do
     [violation] = check([{"Shop.Cart", deny: [:io]}])
     text = Ineffective.Report.explain(violation.function, violation.origin)

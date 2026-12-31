@@ -1208,18 +1208,18 @@ defmodule Ineffective.Call do
 
   # Calls a function without a summary, which would already have the declared effects.
   defp without_summary(state, id, args, call) do
-    {effects, value, state} = state |> call.(args) |> declare(id)
     {_effects, handled} = Declaration.get(state.declared, state.beam, id)
+    {effects, value, state} = call.(state, args)
 
-    if Effects.only_marks(handled) == [] do
-      {effects, value, state}
-    else
-      # Which effects are those of the arguments can be seen by calling it with parameters first.
+    if Enum.any?(handled, &is_tuple/1) do
+      # This only concerns effects of the arguments. Calling it with parameters shows which ones are.
       params = for {_, index} <- Enum.with_index(args), do: Value.param(index)
-      {latent, _value, state} = state |> call.(params) |> declare(id)
-      summary = %{effects: locate(latent, {nil, 0}), value: Value.none()}
-      {instantiated, _value, state} = instantiate(state, id, summary, args)
-      {Effects.join(effects, Effects.only_during(instantiated)), value, state}
+      {effects, _value, state} = state |> call.(params) |> declare(id)
+      summary = %{effects: locate(%{effects | labels: %{}}, {nil, 0}), value: Value.none()}
+      {of_arguments, _value, state} = instantiate(state, id, summary, args)
+      {Effects.join(%{effects | latent: %{}}, of_arguments), value, state}
+    else
+      declare({effects, value, state}, id)
     end
   end
 
@@ -1312,7 +1312,7 @@ defmodule Ineffective.Call do
   If a function has the effect `:dynamic`, all it is given counts as called.
   """
   @spec limit_latent(t, Effects.t(), crowded) :: {Effects.t(), t}
-  def limit_latent(state, %{labels: labels, latent: latent} = effects, _crowded)
+  def limit_latent(state, %{labels: labels, latent: latent}, _crowded)
       when is_map_key(labels, :dynamic) do
     # Unknown code may call whatever it can reach, so there is no point in being more specific.
     available =
@@ -1323,8 +1323,7 @@ defmodule Ineffective.Call do
           do: capability
 
     {reached, _value, state} = reach(state, available, MapSet.new())
-    reached = Effects.mark(reached, Effects.marks(effects))
-    {Effects.join(%{Effects.none() | labels: labels}, reached), state}
+    {Effects.join(%{Effects.none() | labels: labels}, within(reached, latent)), state}
   end
 
   def limit_latent(state, effects, crowded) do
@@ -1343,6 +1342,15 @@ defmodule Ineffective.Call do
     {many, others} = Map.split_with(effects.latent, &crowded?(crowded, &1))
     merged = Effects.merge_latent(%{Effects.none() | latent: many})
     {Effects.join(%{effects | latent: others}, merged), state}
+  end
+
+  # The effects of what is reachable through latent calls. Any of these may be the one leading to an
+  # effect, so the shortest origin is as good as others.
+  defp within(effects, latent) when latent == %{}, do: effects
+
+  defp within(effects, latent) do
+    origin = latent |> Enum.map(fn {_, {_, origin}} -> origin end) |> Enum.min_by(&length/1)
+    trace(effects, origin, Effects.common_handled(latent))
   end
 
   defp crowded?(:all, _latent), do: true

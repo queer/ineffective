@@ -123,7 +123,7 @@ defmodule Ineffective.AssumptionsTest do
              ]
     end
 
-    test "a handler in the same process does not apply to them" do
+    test "a handler vouches for the process they are called in" do
       others = """
       defmodule Repo do
         use Ineffective
@@ -134,9 +134,19 @@ defmodule Ineffective.AssumptionsTest do
       end
       """
 
-      code = "def run, do: Repo.transaction(&Repo.lock/0)"
-      assert infer(code, [], @adapter <> others) == []
-      assert infer(code, [assume: @assume], @adapter <> others) == [:in_transaction, :net]
+      options = [assume: @assume, effects: [in_transaction: []]]
+      direct = [handles_in_process: [in_transaction: ["Adapter.tx/1"]]] ++ options
+
+      for {function, options} <- [{"Repo.transaction", options}, {"Adapter.tx", direct}] do
+        run = &infer("def run, do: #{function}(#{&1})", options, @adapter <> others)
+        assert run.("&Repo.lock/0") == [:net]
+        assert run.("fn -> spawn(&Repo.lock/0) end") == [:in_transaction, :net, :process]
+        assert run.("fn -> Adapter.tx(&Repo.lock/0, 1) end") == [:in_transaction, :net]
+      end
+
+      code = "def run, do: go(&Repo.lock/0)\ndef go(f), do: Adapter.tx(f)"
+      assert infer(code, direct, @adapter <> others) == [:net]
+      assert infer(code, options, @adapter <> others) == [:in_transaction, :net]
     end
   end
 

@@ -98,6 +98,35 @@ defmodule Ineffective.CacheTest do
     assert check.([]) == []
   end
 
+  test "a changed dependency gives the same result as without a cache", %{path: path} do
+    app = """
+    defmodule App do
+      def run, do: Lib.each(fn -> Lib.pay() end)
+    end
+    """
+
+    rules = [{"App", deny: [:pay, :io]}]
+
+    run = fn lib, cache ->
+      modules = compile("#{app}\ndefmodule Lib do\nuse Ineffective\n#{lib}\nend")
+      options = options(modules, [effects: [pay: []]] ++ cache)
+      for violation <- Ineffective.check([App], rules, options), do: violation.effect
+    end
+
+    for {lib, expected} <- [
+          {"def each(f), do: f.()\ndef pay, do: 1", []},
+          # The library calls what it is given in another way.
+          {"def each(f), do: spawn(f)\ndef pay, do: :erlang.display(1)", [:io]},
+          {"def each(_), do: 1\ndef pay, do: :erlang.display(1)", []},
+          {"def each(f), do: f.()\n@effect :pay\ndef pay, do: 1", [:pay]},
+          {"@handles :pay\ndef each(f), do: f.()\n@effect :pay\ndef pay, do: 1", []}
+        ] do
+      assert run.(lib, []) == expected
+      assert run.(lib, cache: path) == expected
+      assert run.(lib, cache: path) == expected
+    end
+  end
+
   test "a damaged file is ignored", %{path: path} do
     File.write!(path, "damaged")
     assert check(@code, path) == []
