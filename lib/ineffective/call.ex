@@ -355,10 +355,10 @@ defmodule Ineffective.Call do
   defp resolve(
          state,
          {:dispatch, protocol, name},
-         {{:sym, _, [{:type, type} | _]} = key, payload},
+         {{:sym, _, [{filter, type} | _]} = key, payload},
          args
        )
-       when type in [:list, :tuple],
+       when filter == :tag or (filter == :type and type in [:list, :tuple]),
        do: dispatch(state, protocol, type_module(key), name, [%{key => payload} | args])
 
   # An operation on a symbolic value stays latent.
@@ -1167,11 +1167,13 @@ defmodule Ineffective.Call do
           Beam.size(state.beam, id) <= @max_typed_size,
           type = args |> Enum.at(index) |> type(),
           # A clause for the same type says nothing about the others.
-          Enum.any?(tests, &(&1 != {:matched, type})),
+          Enum.any?(tests, &(&1 not in [:key, {:matched, type}])),
           do: {index, {:type, type}}
 
+    keys = for {index, tests} <- Beam.type_tests(state.beam, id), :key in tests, do: index
+
     atoms =
-      for index <- Beam.function(state.beam, id).selectors.atoms,
+      for index <- keys ++ Beam.function(state.beam, id).selectors.atoms,
           is_map_key(literals, index),
           into: types |> Enum.sort() |> Enum.take(@max_types) |> Map.new(),
           do: {index, {:atom, literals[index]}}

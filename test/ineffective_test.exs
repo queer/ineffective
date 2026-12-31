@@ -107,6 +107,44 @@ defmodule IneffectiveTest do
       assert effects(code) == []
     end
 
+    test "only the option with the given key counts" do
+      options = "[quiet: fn _ -> 1 end, loud: &:erlang.display/1]"
+
+      assert effects("def run, do: Keyword.get(#{options}, :quiet).(1)") == []
+      assert effects("def run, do: Keyword.get(#{options}, :loud).(1)") == [:io]
+
+      # `Access` raises for some keys.
+      for {select, expected} <- [
+            {"Keyword.get(options, :quiet)", []},
+            {"options[:quiet]", [:raise]}
+          ] do
+        assert effects("""
+               def run, do: go(#{options})
+               defp go(options), do: #{select}.(1)
+               """) == expected
+      end
+
+      assert effects("""
+             def run, do: go(loud: &:erlang.display/1)
+             defp go(options), do: Keyword.get(options, :quiet, &:erlang.halt/1).(1)
+             """) == [:os]
+    end
+
+    test "an option counts if its key is not known" do
+      assert effects("""
+             def run, do: go([{:erlang.binary_to_atom("quiet"), &:erlang.display/1}])
+             defp go(options), do: Keyword.get(options, :quiet, fn _ -> 1 end).(1)
+             """) == [:io]
+
+      # The key is a parameter that is known to be an atom, but not which one.
+      assert effects("""
+             def run, do: named(:erlang.binary_to_atom("quiet"))
+             defp named(key) when is_atom(key), do: go([{key, &:erlang.display/1}])
+             defp named(list) when is_list(list), do: list
+             defp go(options), do: Keyword.get(options, :quiet, fn _ -> 1 end).(1)
+             """) == [:io]
+    end
+
     test "functions returned by functions and captured in others" do
       assert effects("""
              def run, do: compose(fn x -> x end, &:erlang.display/1).(1)

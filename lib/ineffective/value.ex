@@ -67,6 +67,7 @@ defmodule Ineffective.Value do
           | :any
           | :deep
           | {:type | :not_type, :list | :map | :tuple}
+          | {:tag, atom}
   @type capability ::
           {:fun, Ineffective.Core.id()}
           | {:module, module}
@@ -250,8 +251,8 @@ defmodule Ineffective.Value do
   `:any` selects all keys and values of a map or all elements of a tuple. Selecting `:tail` gives
   the list itself if its length is unknown. `{:elem, index, size, tag}` is an element of tuples with
   that size, and with that atom as first element unless it is `:none`. `{:type, type}` leaves only
-  the alternatives of a type, and `{:not_type, type}` all others. Parts that do not exist are no
-  value.
+  the alternatives of a type, and `{:not_type, type}` all others. `{:tag, atom}` leaves only tuples
+  which may have that atom as first element. Parts that do not exist are no value.
   """
   @spec project(t, selector) :: t
   def project(value, selector),
@@ -287,6 +288,17 @@ defmodule Ineffective.Value do
   defp project_alternative({key, payload}, {:not_type, type}),
     do: if(type(key) == type, do: none(), else: %{key => payload})
 
+  defp project_alternative({{:tuple, _, {:atom, tag}} = key, elements}, {:tag, expected}),
+    do: if(tag == expected, do: %{key => elements}, else: none())
+
+  defp project_alternative({{:tuple, size, :none} = key, elements}, {:tag, tag}) do
+    first = if size > 0, do: hd(elements), else: none()
+
+    if Enum.any?(first, fn {key, _} -> possible_atom?(key, tag) end),
+      do: %{key => elements},
+      else: none()
+  end
+
   defp project_alternative({{:tuple, _, _}, elements}, {:elem, index}),
     do: Enum.at(elements, index, none())
 
@@ -312,6 +324,9 @@ defmodule Ineffective.Value do
 
   defp project_alternative(_alternative, _selector), do: none()
 
+  defp possible_atom?({:atom, atom}, expected), do: atom == expected
+  defp possible_atom?(key, _expected), do: possible_type?(key, :atom)
+
   # A map with this key is assumed to be a struct, so its name is known to be one.
   defp struct_name(capabilities),
     do: capabilities |> Enum.map(&if(&1 == :dynamic, do: :struct, else: &1)) |> opaque()
@@ -321,6 +336,7 @@ defmodule Ineffective.Value do
       {:type, type} -> possible?(path, type)
       {:not_type, type} -> not match?([{:type, ^type} | _], path)
       {:key, _} -> possible?(path, :map)
+      {:tag, tag} -> possible?(path, :tuple) and not other_tag?(path, tag)
       {:elem, _} -> possible?(path, :tuple)
       {:elem, _, _, _} -> possible?(path, :tuple)
       :any -> possible?(path, :map) or possible?(path, :tuple)
@@ -329,7 +345,11 @@ defmodule Ineffective.Value do
     end
   end
 
+  defp other_tag?([{:tag, tag} | _], other), do: tag != other
+  defp other_tag?(_path, _tag), do: false
+
   defp possible?([{:type, type} | _], other), do: type == other
+  defp possible?([{:tag, _} | _], other), do: other == :tuple
   defp possible?([{:not_type, type} | path], other), do: type != other and possible?(path, other)
   defp possible?(_path, _type), do: true
 
@@ -339,6 +359,9 @@ defmodule Ineffective.Value do
   # A type is only needed until something else is selected, which determines it just as well.
   defp extend([:deep], _selector), do: [:deep]
   defp extend([{:type, _} | _] = path, {:not_type, _}), do: path
+  # This says more than any type. It is still needed to select an element.
+  defp extend([{:tag, _} | _] = path, {filter, _}) when filter in [:type, :not_type, :tag],
+    do: path
 
   defp extend(path, {:not_type, _} = selector) do
     {excluded, path} = Enum.split_while(path, &match?({:not_type, _}, &1))
@@ -370,6 +393,7 @@ defmodule Ineffective.Value do
   def type({:kind, :data}), do: :unknown
   def type({:kind, kind}), do: kind
   def type({:sym, _, [{:type, type} | _]}), do: type
+  def type({:sym, _, [{:tag, _} | _]}), do: :tuple
   def type(type) when type in [:list, :map], do: type
   def type(_key), do: :unknown
 
@@ -801,8 +825,9 @@ defmodule Ineffective.Value do
     end)
   end
 
-  defp covered_symbol?(value, root, [{filter, _} | path]) when filter in [:type, :not_type],
-    do: is_map_key(value, {:sym, root, path}) or covered_symbol?(value, root, path)
+  defp covered_symbol?(value, root, [{filter, _} | path])
+       when filter in [:type, :not_type, :tag],
+       do: is_map_key(value, {:sym, root, path}) or covered_symbol?(value, root, path)
 
   defp covered_symbol?(value, root, _path), do: is_map_key(value, {:sym, root, [:deep]})
 

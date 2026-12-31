@@ -115,8 +115,22 @@ defmodule Ineffective.Eval do
     {Value.put_element(tuple, index, size, new), state}
   end
 
+  defp eval({:find, key, list}, env, state) do
+    {key, state} = eval(key, env, state)
+    {list, state} = eval(list, env, state)
+    tuples = Value.elements(list)
+
+    found =
+      case Map.keys(key) do
+        [{:atom, tag}] -> Value.project(tuples, {:tag, tag})
+        _ -> tuples
+      end
+
+    {Value.join(found, Value.atom(false)), state}
+  end
+
   defp eval({:apply, site, {:fun, id, []}, args}, env, state) do
-    literals = literals(args)
+    literals = literals(args, env)
     {args, state} = eval_all(args, env, state)
     outcome(state, site, Call.invoke(state.call, id, args, literals))
   end
@@ -130,7 +144,7 @@ defmodule Ineffective.Eval do
   defp eval({:call, site, ir, name, args}, env, state) do
     {module, state} = eval(ir, env, state)
     {name, state} = eval(name, env, state)
-    literals = literals(args)
+    literals = literals(args, env)
     {args, state} = eval_all(args, env, state)
 
     case {Map.keys(module), Map.keys(name)} do
@@ -192,8 +206,11 @@ defmodule Ineffective.Eval do
     {Value.join(value, Value.opaque([:dynamic])), state}
   end
 
-  defp literals(args) do
-    for {{:value, value}, index} <- Enum.with_index(args),
+  # A variable has the value of a literal in a variant of a function made for this one.
+  defp literals(args, env) do
+    for {arg, index} <- Enum.with_index(args),
+        value = with({:var, name} <- arg, do: {:value, Map.fetch!(env, name)}),
+        {:value, value} <- [value],
         [{:atom, atom}] <- [Map.keys(value)],
         into: %{},
         do: {index, atom}

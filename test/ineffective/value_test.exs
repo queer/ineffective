@@ -65,6 +65,22 @@ defmodule Ineffective.ValueTest do
     assert Value.project(value, {:elem, 2}) == Value.none()
   end
 
+  test "projecting by tag leaves out tuples with another one" do
+    tag = &Value.project(&1, {:tag, :a})
+    pair = &Value.tuple([&1, Value.fun(@f)])
+
+    assert tag.(pair.(Value.atom(:a))) == pair.(Value.atom(:a))
+    assert tag.(pair.(Value.atom(:b))) == Value.none()
+    assert tag.(pair.(Value.kind(:integer))) == Value.none()
+    assert tag.(Value.tuple([])) == Value.none()
+
+    symbol = Value.project(Value.param(0), {:type, :atom})
+
+    for first <- [Value.boolean() |> Value.join(Value.atom(:a)), Value.kind(:atom), symbol] do
+      assert tag.(pair.(first)) == pair.(first)
+    end
+  end
+
   test "projecting an opaque value keeps its capabilities" do
     opaque = Value.opaque([{:fun, @f}])
     assert Value.project(opaque, {:elem, 0}) == opaque

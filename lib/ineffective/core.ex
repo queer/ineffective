@@ -28,6 +28,7 @@ defmodule Ineffective.Core do
       {:case, expr, [{patterns, guard, body}]}     the guard is an expression, see `Ineffective.Guard`
       {:element, index, expr}                      `elem/2` with a literal, zero-based index
       {:put_element, index, size | nil, expr, expr}    `put_elem/3` with such an index
+      {:find, key, list}                           `:lists.keyfind/3` for the first element
       {:apply, site, fun, args}
       {:call, site, module, name, args}
       {:primop, site, name, args}                  one of Core Erlang, or `:module_field` for `x.y`
@@ -69,7 +70,8 @@ defmodule Ineffective.Core do
   The indices of parameters that select a clause by being compared with atoms, of those whose type is
   tested anywhere, and of those passed on to another function, with their position there.
 
-  Types are tested by matching a pattern of some type, or by a check such as `is_list/1`.
+  Types are tested by matching a pattern of some type, or by a check such as `is_list/1`. A parameter
+  can also be a key which selects a tuple in a list.
   """
   @type selectors :: %{
           atoms: [non_neg_integer],
@@ -77,7 +79,7 @@ defmodule Ineffective.Core do
           passed: [{non_neg_integer, id, non_neg_integer}]
         }
 
-  @type type_test :: :checked | {:matched, atom}
+  @type type_test :: :checked | {:matched, atom} | :key
 
   @type function_ir :: %{
           params: [term],
@@ -146,6 +148,7 @@ defmodule Ineffective.Core do
       # There are expressions for these.
       {:erlang, :element, 2} -> nil
       {:erlang, :setelement, 3} -> nil
+      {:lists, :keyfind, 3} -> nil
       called -> called
     end
   end
@@ -250,6 +253,9 @@ defmodule Ineffective.Core do
 
     uses(args, indices, acc)
   end
+
+  defp uses({:find, {:var, key}, list}, indices, acc) when is_map_key(indices, key),
+    do: uses(list, indices, update_in(acc.types, &[{indices[key], :key} | &1]))
 
   defp uses({:apply, _, {:fun, id, captured}, args}, indices, acc),
     do: uses(args, indices, passed(acc, id, Enum.map(captured, &{:var, &1}) ++ args, indices))
@@ -500,6 +506,13 @@ defmodule Ineffective.Core do
         else
           _ -> {{:call, scope.site, module, name, args}, acc}
         end
+
+      {{{:ok, :lists}, {:ok, :keyfind}}, [_key, index, _list]} ->
+        [key, _index, list] = args
+
+        if literal(index) == {:ok, 1},
+          do: {{:find, key, list}, acc},
+          else: {{:call, scope.site, module, name, args}, acc}
 
       {{{:ok, :erlang}, {:ok, :make_fun}}, [fun_module, fun_name, arity]} ->
         with {:ok, arity} when arity in 0..255 <- literal(arity),
