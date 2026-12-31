@@ -5,17 +5,6 @@ defmodule Ineffective.EffectCase do
 
   use ExUnit.CaseTemplate
 
-  # These depend on a large part of Elixir and Erlang, as described in the README.
-  @assume [
-    {"Kernel.inspect/2", []},
-    {"IO.warn/1", []},
-    {"IO.warn/2", []},
-    {"IO.warn_once/3", []},
-    {":logger", [:io]},
-    {":HashDict", []},
-    {":sys", []}
-  ]
-
   using do
     quote do
       import Ineffective.EffectCase
@@ -38,7 +27,7 @@ defmodule Ineffective.EffectCase do
 
   @doc "Options which keep inference fast by leaving out what tests do not need."
   def options(modules, options \\ []),
-    do: Keyword.merge([modules: modules, assume: @assume, applications: [:logger]], options)
+    do: Keyword.merge([modules: modules, applications: [:logger]], options)
 
   @doc """
   Leaves out `:raise`, which many functions of the standard library have for arguments they do not

@@ -12,13 +12,6 @@ def project do
       rules: [
         {"Shop.Pricing", deny: :all, allow: [:raise, :state]},
         {"Shop.Catalog.*", deny: [:net, :fs]}
-      ],
-      # Recommended, see "Boundaries" below.
-      assume: [
-        {":file", [:fs]},
-        {"IO.warn/1", []},
-        {"IO.warn/2", []},
-        {"Kernel.inspect/2", []}
       ]
     ],
     deps: [{:ineffective, github: "queer/ineffective", runtime: false}]
@@ -129,8 +122,8 @@ the library has to be there in every environment the project is compiled in. See
 
 Only native functions are listed in a table, `Ineffective.Native`: they have no code to look at, and
 everything else is made of them. All other effects are inferred from code. Nothing is known in
-advance about any library, including Elixir and OTP. A `GenServer` is code that spawns, sends and
-receives.
+advance about any library, including Elixir and OTP, but for the assumptions below. A `GenServer` is
+code that spawns, sends and receives.
 
 - Calls through any number of functions, modules, dependencies, Elixir and OTP.
 - Functions passed as arguments, captured, returned, or stored in data. `Enum.map/2` has the effects
@@ -149,38 +142,50 @@ receives.
 An effect that depends on an argument of a public function is part of its signature, but no
 violation. It counts where the function is called with an argument that has the effect.
 
-## Boundaries
+## Assumptions
 
-As nothing is known in advance, common functions have the effects of everything they could do.
-`inspect/2` runs any implementation of `Inspect`. Writing to a log may run any handler. File
-functions send a message to a process which does the work. This is true, but rarely what a rule is
-about: without assumptions, a function that writes a file has almost all effects. `assume` sets the
-effects of functions or modules instead of inferring them:
+A few functions of Elixir and Erlang can do almost anything in theory and are used almost everywhere.
+`inspect/2` runs any implementation of `Inspect`, and writing to a log runs any handler. Inferring
+this is correct, but of little use: `File.write!/2` would have nearly all effects. So these functions
+have assumed effects by default, which are used instead of inferring them:
+
+| Functions | Effects | What is missed |
+| --- | --- | --- |
+| `inspect/2`, `Exception.message/1`, `Macro.to_string/1`, and what these use for atoms | none | effects of implementations of `Inspect` and `message/1` |
+| `IO.warn/1`, `IO.warn/2` | none | **warnings your own code prints** |
+| `:logger`, which `Logger` uses | `:io` | effects of handlers, filters and formatters |
+| `:file`, which `File` uses | `:fs` | messages to the process which does the work |
+| debugging support in every `GenServer` | `:message`, `:process`, `:exit` | debug functions and logs, `code_change/3` |
+| `:HashDict`, `:HashSet` | none | nothing: these do not exist, but are still mentioned in Elixir |
+
+`Ineffective.Assumptions` has the complete list and the reasons. It is the only place which knows
+anything about functions that have code.
+
+Entries in `assume` replace defaults and add assumptions of your own, for functions or modules:
 
 ```elixir
 ineffective: [
   rules: [...],
   assume: [
-    {"Kernel.inspect/2", []},
-    {"IO.warn/1", []},
-    {"IO.warn/2", []},
-    {"IO.warn_once/3", []},
-    {":logger", [:io]},
-    # Only used for debugging processes.
-    {":sys", []},
-    # Without this, some functions of `File` only have effects such as `:message`.
-    {":file", [:fs]},
-    # Deprecated parts of Elixir call these modules, which do not exist.
-    {":HashDict", []},
-    {":HashSet", []},
+    # Report warnings, also those of Elixir about deprecated arguments.
+    {"IO.warn/1", [:io]},
+    {"IO.warn/2", [:io]},
     # A library which decides at run time what to call.
     {"Shop.Repo", [:net, :raise]}
   ]
 ]
 ```
 
-This list is a good start. It also makes inference a lot faster. Assumed functions are taken not to
-call functions they are given.
+To infer everything, turn the defaults off. Expect many more effects, above all `:dynamic`:
+
+```elixir
+ineffective: [
+  default_assumptions: false,
+  rules: [...]
+]
+```
+
+Functions with assumed effects are taken not to call functions they are given.
 
 ## Limits
 
@@ -221,8 +226,8 @@ Only functions with a rule that denies something are analysed, together with all
 for dependencies are kept in `_build` until one of them changes.
 
 How long this takes the first time depends on what is reached: from a second for plain data
-structures to several minutes for everything which starts processes or sockets. Assumptions for
-functions at the boundary, like those above, are the best way to reduce it.
+structures to several minutes for everything which starts processes or sockets. Assumptions about
+functions many others depend on are the best way to reduce it.
 
 ## Development
 

@@ -138,6 +138,30 @@ defmodule Mix.Tasks.Compile.IneffectiveTest do
     assert output =~ ~s(unknown effect :biling for "Fixture.Other.charge/1")
   end
 
+  test "can turn off default assumptions", %{tmp_dir: dir} do
+    write(dir, "lib/core.ex", """
+    defmodule Fixture.Core do
+      def double(x), do: :file.delete(x)
+    end
+    """)
+
+    mixfile = String.replace(@mixfile, "deny: :all", "deny: [:fs]")
+    write(dir, "mix.exs", String.replace(mixfile, "PATH", inspect(File.cwd!())))
+    assert {output, 1} = mix(dir, ["compile"])
+    assert output =~ "Fixture.Core.double/1 has the effect :fs"
+
+    # This is inferred to send a message, so other rules are needed.
+    mixfile = String.replace(mixfile, "rules:", "default_assumptions: false, rules:")
+    mixfile = String.replace(mixfile, "deny: [:fs]", "deny: [:message]")
+    write(dir, "mix.exs", String.replace(mixfile, "PATH", inspect(File.cwd!())))
+    assert {output, 1} = mix(dir, ["compile"])
+    assert output =~ "Fixture.Core.double/1 has the effect :message"
+
+    assert {output, 0} = mix(dir, ["ineffective", "Fixture.Core.double/1"])
+    assert output =~ ":message"
+    refute output =~ ":fs"
+  end
+
   test "reports an invalid configuration", %{tmp_dir: dir} do
     invalid = String.replace(@mixfile, "deny: :all", "deny: [:oi]")
     write(dir, "mix.exs", String.replace(invalid, "PATH", inspect(File.cwd!())))

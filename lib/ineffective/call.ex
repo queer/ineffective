@@ -680,7 +680,19 @@ defmodule Ineffective.Call do
         Value.items(args)
       ])
 
-  defp assumed(state, {module, _, _} = id), do: state.assumed[id] || state.assumed[module]
+  defp assumed(state, {module, _, _} = id) do
+    case state.assumed do
+      %{^id => labels} ->
+        labels
+
+      # A function which is known not to exist has no effects.
+      %{^module => labels} ->
+        if Beam.function?(state.beam, id) or not Beam.readable?(state.beam, module), do: labels
+
+      %{} ->
+        nil
+    end
+  end
 
   ## Protocols
 

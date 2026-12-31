@@ -4,7 +4,8 @@ defmodule Ineffective do
 
   Every function has an *effect signature*: a set of effects such as `:io` or `:net` (see
   `Ineffective.Native` for all of them), and the effects it takes over from its arguments.
-  Signatures are inferred from compiled modules. No annotations are needed.
+  Signatures are inferred from compiled modules. No annotations are needed. For a few functions of
+  Elixir and Erlang they are assumed by default, see `Ineffective.Assumptions`.
 
   What a project declares is a policy, which allows or denies effects in parts of its code. See
   `Ineffective.Policy` for its format and `Mix.Tasks.Compile.Ineffective` for how to enable it.
@@ -21,7 +22,7 @@ defmodule Ineffective do
     5. `Ineffective.Policy` decides whether the effects are allowed.
   """
 
-  alias Ineffective.{Beam, Cache, Declaration, Effects, Policy, Solver}
+  alias Ineffective.{Assumptions, Beam, Cache, Declaration, Effects, Policy, Solver}
 
   @type violation :: %{
           function: mfa,
@@ -63,6 +64,8 @@ defmodule Ineffective do
     * `:assume` - a list of `{pattern, effects}` for functions or modules whose effects should not
       be inferred, with patterns as described in `Ineffective.Policy`. This is useful for native
       code. The functions are assumed not to call any function they are given.
+    * `:default_assumptions` - whether to use those in `Ineffective.Assumptions` as well, which is
+      the default
     * `:effects` - a keyword list with the effects of a project and patterns for functions which
       have them, in addition to their other ones. See `Ineffective.Declaration`.
     * `:handles` - the same for functions which handle an effect, so that callers do not have it
@@ -170,13 +173,14 @@ defmodule Ineffective do
       Keyword.validate!(options,
         modules: [],
         assume: [],
+        default_assumptions: true,
         effects: [],
         handles: [],
         applications: nil
       )
 
     known = Declaration.known(options[:effects])
-    assumed = Map.new(options[:assume], &parse_assumption!(&1, known))
+    assumed = assumptions(options[:assume], options[:default_assumptions], known)
     beam = Beam.new(options[:modules])
 
     beam =
@@ -189,6 +193,19 @@ defmodule Ineffective do
     after
       Beam.delete(beam)
     end
+  end
+
+  defp assumptions(assume, default?, known) do
+    assumed = Map.new(assume, &parse_assumption!(&1, known))
+    default = if default?, do: Assumptions.default(), else: []
+
+    for assumption <- default,
+        {target, effects} = parse_assumption!(assumption, known),
+        not is_map_key(assumed, target),
+        # What is assumed about a function takes precedence over what is assumed about its module.
+        not (is_tuple(target) and is_map_key(assumed, elem(target, 0))),
+        into: assumed,
+        do: {target, effects}
   end
 
   defp parse_assumption!({source, effects}, known) do

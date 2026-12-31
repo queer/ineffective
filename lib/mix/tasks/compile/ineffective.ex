@@ -25,6 +25,8 @@ defmodule Mix.Tasks.Compile.Ineffective do
     * `:rules` - see `Ineffective.Policy`
     * `:assume` - effects of functions which cannot be inferred, such as native code:
       `[{"MyApp.Native.hash/1", []}]`. See `Ineffective.infer/2`.
+    * `:default_assumptions` - set this to `false` to infer the effects of all functions of Elixir
+      and Erlang, including those assumed in `Ineffective.Assumptions`
     * `:effects` - effects of the project's own, and functions which have them:
       `[billing: ["Stripe.*"], personal_data: []]`. See `Ineffective.Declaration`.
     * `:handles` - functions which handle an effect: `[billing: ["MyApp.Billing.try/1"]]`
@@ -46,6 +48,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
       Keyword.validate!(Mix.Project.config()[:ineffective] || [],
         rules: [],
         assume: [],
+        default_assumptions: true,
         effects: [],
         handles: []
       )

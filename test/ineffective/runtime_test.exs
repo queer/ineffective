@@ -69,7 +69,9 @@ defmodule Ineffective.RuntimeTest do
     inferred =
       Ineffective.infer(for({module, _} <- examples, do: {module, :run, 0}),
         modules: modules,
-        applications: [:logger]
+        applications: [:logger],
+        # Checks what is inferred, not what is assumed.
+        default_assumptions: false
       )
 
     traced = trace_effects()
