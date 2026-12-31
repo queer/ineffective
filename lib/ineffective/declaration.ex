@@ -65,41 +65,11 @@ defmodule Ineffective.Declaration do
   taken care of cannot be verified, so this is as much a matter of trust as `:assume`.
   """
 
-  alias Ineffective.{Beam, Effects, Policy, Native}
+  alias Ineffective.{Beam, Core, Effects, Native, Policy}
 
   @type effects :: [atom]
   @type handled :: [atom]
   @type t :: %{mfa => {effects, handled}}
-
-  # Calls of these are compiled into calls of another function with other arguments, which
-  # `:elixir_rewrite.inline/3` does not know about.
-  @rewritten %{
-    {Float, :to_charlist, 1} => {:erlang, :float_to_list, 2},
-    {Float, :to_string, 1} => {:erlang, :float_to_binary, 2},
-    {Kernel, :is_map_key, 2} => {:erlang, :is_map_key, 2},
-    {Map, :delete, 2} => {:maps, :remove, 2},
-    {Map, :fetch, 2} => {:maps, :find, 2},
-    {Map, :fetch!, 2} => {:erlang, :map_get, 2},
-    {Map, :has_key?, 2} => {:erlang, :is_map_key, 2},
-    {Map, :put, 3} => {:maps, :put, 3},
-    {Map, :replace!, 3} => {:maps, :update, 3},
-    {Port, :monitor, 1} => {:erlang, :monitor, 2},
-    {Process, :group_leader, 2} => {:erlang, :group_leader, 2},
-    {Process, :monitor, 1} => {:erlang, :monitor, 2},
-    {Process, :monitor, 2} => {:erlang, :monitor, 3},
-    {Tuple, :delete_at, 2} => {:erlang, :delete_element, 2},
-    {Tuple, :duplicate, 2} => {:erlang, :make_tuple, 2},
-    {Tuple, :insert_at, 3} => {:erlang, :insert_element, 3}
-  }
-
-  # Nothing is left of calls of these, so that effects declared for them would be lost.
-  @compiled_away [
-    {Kernel, :elem, 2},
-    {Kernel, :put_elem, 3},
-    {:erlang, :element, 2},
-    {:erlang, :setelement, 3},
-    {MapSet, :new, 0}
-  ]
 
   ## In code
 
@@ -197,7 +167,7 @@ defmodule Ineffective.Declaration do
     for {effect, sources} <- option,
         source <- patterns!(effect, sources),
         id <- matching!(beam, source),
-        called <- Enum.uniq([id, compiled(id)]),
+        called <- Enum.uniq([id, compiled!(id, source)]),
         do: {effect, called}
   end
 
@@ -226,33 +196,21 @@ defmodule Ineffective.Declaration do
               "or does not exist"
     end
 
-    for {module, name, arity} = id <- functions, id in @compiled_away do
+    functions
+  end
+
+  # The compiler replaces some calls. If nothing is left of one, its effects would be lost.
+  defp compiled!({module, name, arity} = id, source) do
+    Core.compiled(id) ||
       raise ArgumentError,
             "cannot declare an effect for #{inspect(source)}, because calls of " <>
               "#{Exception.format_mfa(module, name, arity)} do not exist after compilation"
-    end
-
-    functions
   end
 
   defp functions(beam, module) do
     for {name, arity} <- Beam.defined(beam, module),
         not Ineffective.generated?(name, arity),
         do: {module, name, arity}
-  end
-
-  # The function which calls of a function in the standard library are compiled into.
-  defp compiled({module, name, arity} = id) do
-    case @rewritten do
-      %{^id => other} ->
-        other
-
-      %{} ->
-        case :elixir_rewrite.inline(module, name, arity) do
-          {module, name} -> {module, name, arity}
-          false -> id
-        end
-    end
   end
 
   ## During inference

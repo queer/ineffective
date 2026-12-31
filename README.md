@@ -129,8 +129,8 @@ the library has to be there in every environment the project is compiled in. See
 
 Only native functions are listed in a table, `Ineffective.Native`: they have no code to look at, and
 everything else is made of them. All other effects are inferred from code. Nothing is known in
-advance about any library, including Elixir and OTP, except for what the compiler inserts for `x.y`.
-A `GenServer` is code that spawns, sends and receives.
+advance about any library, including Elixir and OTP. A `GenServer` is code that spawns, sends and
+receives.
 
 - Calls through any number of functions, modules, dependencies, Elixir and OTP.
 - Functions passed as arguments, captured, returned, or stored in data. `Enum.map/2` has the effects

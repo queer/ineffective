@@ -300,6 +300,7 @@ defmodule Ineffective.DeclarationTest do
             [effects: [billing: ["Kernel.elem/2"]]],
             [effects: [billing: ["Kernel.put_elem/3"]]],
             [effects: [billing: ["MapSet"]]],
+            [effects: [billing: [":maps.get/3"]]],
             [effects: [all: ["Billing"]]],
             [handles: [billing: ["Billing"]]],
             [handles: [dynamic: ["Billing"]]],

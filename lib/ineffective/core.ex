@@ -30,7 +30,8 @@ defmodule Ineffective.Core do
       {:put_element, index, size | nil, expr, expr}    `put_elem/3` with such an index
       {:apply, site, fun, args}
       {:call, site, module, name, args}
-      {:primop, site, name, args}
+      {:primop, site, name, args}                  one of Core Erlang, or `:module_field` for `x.y`
+                                                   where `x` could be a module
       {:try, expr, names, body, handler_names, handler}
       {:catch, expr}
       :crash                                       a compiler generated failure
@@ -110,6 +111,63 @@ defmodule Ineffective.Core do
         }
 
         lift({module, name, arity}, [], fun, scope, functions)
+    end
+  end
+
+  @doc """
+  The function which is called in place of the given one after compilation, mostly the same one.
+
+  Returns `nil` if no call is left.
+  """
+  @spec compiled(mfa) :: mfa | nil
+  def compiled({module, name, arity} = id) do
+    # Only the compiler knows, so this lets it translate such a call.
+    args = Macro.generate_arguments(arity, __MODULE__)
+    call = {{:., [], [module, name]}, [], args}
+    quoted = {:fn, [], [{:->, [], [args, call]}]}
+
+    {{:fun, _, {:clauses, clauses}}, _warnings} =
+      Code.with_diagnostics(fn ->
+        quoted |> :elixir.quoted_to_erl(Code.env_for_eval([])) |> elem(0)
+      end)
+
+    forms = [
+      {:attribute, 0, :module, __MODULE__},
+      {:attribute, 0, :export, [call: arity]},
+      {:function, 0, :call, arity, clauses}
+    ]
+
+    {:ok, _, core} = :compile.noenv_forms(forms, [:to_core, :no_spawn_compiler_process])
+
+    {_, function} =
+      Enum.find(:cerl.module_defs(core), &(:cerl.var_name(elem(&1, 0)) == {:call, arity}))
+
+    case function |> :cerl.fun_body() |> called(id) do
+      # There are expressions for these.
+      {:erlang, :element, 2} -> nil
+      {:erlang, :setelement, 3} -> nil
+      called -> called
+    end
+  end
+
+  defp called(node, id) do
+    case :cerl.type(node) do
+      :let ->
+        node |> :cerl.let_body() |> called(id)
+
+      :seq ->
+        node |> :cerl.seq_body() |> called(id)
+
+      :case ->
+        clauses = :cerl.case_clauses(node)
+        if Enum.any?(clauses, &(called(:cerl.clause_body(&1), id) == id)), do: id
+
+      :call ->
+        {:cerl.concrete(:cerl.call_module(node)), :cerl.concrete(:cerl.call_name(node)),
+         :cerl.call_arity(node)}
+
+      _ ->
+        nil
     end
   end
 
@@ -450,6 +508,13 @@ defmodule Ineffective.Core do
         else
           _ -> {{:call, scope.site, module, name, args}, acc}
         end
+
+      # How the compiler translates `x.y` if `x` is no map with such a key, and `x.y()` if it is.
+      {{{:ok, :elixir_erl_pass}, {:ok, :no_parens_remote}}, [_module, _name]} ->
+        {{:primop, scope.site, :module_field, args}, acc}
+
+      {{{:ok, :elixir_erl_pass}, {:ok, :parens_map_field}}, [_name, _value]} ->
+        {List.last(args), acc}
 
       _ ->
         {{:call, scope.site, module, name, args}, acc}

@@ -1,14 +1,13 @@
 defmodule Ineffective.Primitive do
   @moduledoc """
-  Built-in functions with a precise abstract implementation.
+  Functions of the VM with a precise abstract implementation.
 
-  The functions here pass on parts of their arguments, or call them. For other built-in functions,
-  what `Ineffective.Native` tells about them is sufficient.
-
-  All of them are implemented by the VM, but for two helpers the Elixir compiler inserts for `x.y`.
+  The functions here pass on parts of their arguments, or call them. For other native functions,
+  what `Ineffective.Native` tells about them is sufficient. Like there, nothing that has code may be
+  listed here; a test ensures this.
   """
 
-  alias Ineffective.{Beam, Call, Effects, Value}
+  alias Ineffective.{Call, Effects, Value}
 
   @pure [
     {:erlang, :++, 2},
@@ -51,16 +50,14 @@ defmodule Ineffective.Primitive do
     {:erlang, :error, 3},
     {:erlang, :exit, 1},
     {:erlang, :raise, 3},
-    {:erlang, :throw, 1},
-    # Reads a field written as `x.y`, for which `x` may also be a module.
-    {:elixir_erl_pass, :no_parens_remote, 2},
-    # Returns the value of a field written as `x.y()`.
-    {:elixir_erl_pass, :parens_map_field, 2}
+    {:erlang, :throw, 1}
   ]
 
   @primitives MapSet.new(@pure ++ @effectful)
 
   def primitive?(id), do: id in @primitives
+
+  def functions, do: Enum.to_list(@primitives)
 
   @spec call(Call.t(), Ineffective.Core.id(), [Value.t()]) :: Call.outcome()
   def call(state, {module, name, _}, args) when {module, name, length(args)} in @pure,
@@ -90,19 +87,6 @@ defmodule Ineffective.Primitive do
 
   def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
     do: failure(state, id, raised(class, reason))
-
-  # `module.function` without parentheses is deprecated for modules in variables. It is supported
-  # if the module is known, but not reported as unknown otherwise: any access to a field would be.
-  def call(state, {:elixir_erl_pass, :no_parens_remote, 2}, [module, name]) do
-    modules = Map.filter(module, &(match?({{:atom, _}, _}, &1) and module?(state, &1)))
-    {effects, value, state} = Call.run(state, :apply_mfa, [modules, name, Value.items([])])
-    {effects, Value.tuple([Value.atom(:ok), value]), state}
-  end
-
-  def call(state, {:elixir_erl_pass, :parens_map_field, 2}, [_name, value]),
-    do: {Effects.none(), value, state}
-
-  defp module?(state, {{:atom, atom}, _}), do: Beam.exists?(state.beam, atom)
 
   defp failure(state, id, labels), do: {Call.labels(labels, id), Value.none(), state}
 

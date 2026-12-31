@@ -5,8 +5,8 @@ defmodule Ineffective.Native do
   Everything written in Elixir or Erlang is inferred, no matter who wrote it. This only leaves
   functions without code: those written in C, in the VM or in libraries it is shipped with. They are
   the instructions all other code is made of, and what they do has to be written down somewhere.
-  This is the only table of functions in the system. It must not contain anything that has code; a
-  test ensures this.
+  This is the only place which says so. It must not contain anything that has code; a test ensures
+  this. `Ineffective.Primitive` adds how some of these functions pass on their arguments.
 
   ## Labels
 

@@ -7,7 +7,7 @@ defmodule Ineffective.Eval do
   effects of all calls.
   """
 
-  alias Ineffective.{Call, Effects, Guard, Primitive, Value}
+  alias Ineffective.{Beam, Call, Effects, Guard, Primitive, Value}
 
   @doc """
   Computes the summary of a function, given the summaries in `call_state`.
@@ -288,6 +288,18 @@ defmodule Ineffective.Eval do
 
   defp primop(state, site, name, _args) when name in [:recv_next, :remove_message],
     do: {Value.atom(:ok), add_labels(state, site, [:message], :receive)}
+
+  # `module.function` without parentheses is deprecated for modules in variables. It is supported
+  # if the module is known, but not reported as unknown otherwise: any access to a field would be.
+  defp primop(state, site, :module_field, [module, name]) do
+    modules =
+      Map.filter(module, fn {key, _} ->
+        match?({:atom, _}, key) and Beam.exists?(state.call.beam, elem(key, 1))
+      end)
+
+    {value, state} = run(state, site, :apply_mfa, [modules, name, Value.items([])])
+    {Value.tuple([Value.atom(:ok), value]), state}
+  end
 
   defp primop(state, _site, :bs_init_writable, _args), do: {Value.kind(:bitstring), state}
 
