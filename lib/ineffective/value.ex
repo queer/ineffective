@@ -52,9 +52,19 @@ defmodule Ineffective.Value do
       :dynamic        anything found in a message or in state, or data
       :function       a function which got here in another way, but is not known
       :results        whatever the functions among the capabilities return
+      {:mfa, module, name, count}  a module, a name and at least `count` arguments, see below
+      :named          the same, but either the module or the name is not known
 
   Code cannot call a function it has no access to. Calling an opaque value can thus only have the
   effects of its capabilities and those of the arguments, which makes widening safe.
+
+  ## Functions given by name
+
+  A function is often given as `{module, name, args}`, such as in the specification of a child of a
+  supervisor. So wherever these three are next to each other in a tuple or list, they are a
+  capability. The first two are `{:atom, atom}`, `{:param, 0}` for anything in that parameter, or
+  `:unknown`. The number of arguments is `:any` if they may not even be a list. More arguments may be
+  added by whoever calls it.
   """
 
   @type t :: map
@@ -79,6 +89,9 @@ defmodule Ineffective.Value do
           | :dynamic
           | :function
           | :results
+          | {:mfa, mfa_part, mfa_part, count :: non_neg_integer | :any}
+          | :named
+  @type mfa_part :: {:atom, atom} | {:param, non_neg_integer} | :unknown
 
   # Limits for `normalize/1`. They bound the domain, and with it inference time. Raising them
   # improves precision; no value affects soundness.
@@ -93,6 +106,9 @@ defmodule Ineffective.Value do
   @max_repeated 2
   @max_items 12
   @max_fields 48
+
+  # How many functions three values can give by name. With more of them, they count as not known.
+  @max_combinations 12
 
   ## Construction
 
@@ -520,10 +536,10 @@ defmodule Ineffective.Value do
   defp alternative_capabilities({key, payload}, binders) do
     case {key, payload} do
       {{:tuple, _, _}, elements} ->
-        union(elements, binders)
+        elements |> union(binders) |> unite(given_by_name(elements))
 
       {:list, {:items, items}} ->
-        union(items, binders)
+        items |> union(binders) |> unite(given_by_name(items))
 
       {:list, {:many, element, improper}} ->
         union([element, improper], binders)
@@ -575,6 +591,8 @@ defmodule Ineffective.Value do
         case capability do
           {:fun, _} -> acc
           :results -> acc
+          {:mfa, _, _, _} -> acc
+          :named -> acc
           {:param, index} -> MapSet.put(acc, {:returned, index, op})
           {:returned, _, _} -> MapSet.put(acc, capability)
           _ -> acc |> MapSet.put(:dynamic) |> MapSet.put(:function)
@@ -595,6 +613,106 @@ defmodule Ineffective.Value do
       MapSet.size(right) == 0 -> left
       true -> MapSet.union(left, right)
     end
+  end
+
+  @doc "The functions given as a module, a name and arguments which are next to each other."
+  @spec given_by_name([t]) :: MapSet.t(capability)
+  def given_by_name([module, name, args | _] = values) do
+    unite(by_name(module, name, count(args)), given_by_name(tl(values)))
+  end
+
+  def given_by_name(_values), do: MapSet.new()
+
+  defp by_name(_module, _name, nil), do: MapSet.new()
+
+  defp by_name(module, name, count),
+    do: combine_names(parts(module, &module_part/1), parts(name, &name_part/1), count)
+
+  # Few functions are given by a value of so many. This is other data, such as a syntax tree.
+  defp combine_names(modules, names, count)
+       when length(modules) * length(names) > @max_combinations,
+       do: MapSet.new(unknown_name(count))
+
+  defp combine_names(modules, names, count) do
+    for module <- modules,
+        name <- names,
+        named <- combine(module, name, count),
+        into: MapSet.new() do
+      named
+    end
+  end
+
+  # If too little is known, this could be any data.
+  defp combine(:unknown, :unknown, _count), do: []
+  defp combine(:unknown, {:atom, _}, count), do: unknown_name(count)
+  defp combine({:atom, _}, :unknown, count), do: unknown_name(count)
+  defp combine(module, name, :any) when :unknown in [module, name], do: []
+  defp combine(module, name, count), do: [{:mfa, module, name, count}]
+
+  @doc "What is left of a function given by name if its name is lost."
+  @spec unknown_name(:any | non_neg_integer) :: [capability]
+  def unknown_name(:any), do: []
+  def unknown_name(_count), do: [:named]
+
+  @doc "The modules and the names of functions that may be found in a value."
+  @spec name_parts(t) :: {modules :: [mfa_part], names :: [mfa_part]}
+  def name_parts(value) do
+    value = follow(value, [:deep])
+    {parts(value, &module_part/1), parts(value, &name_part/1)}
+  end
+
+  @doc "Replaces parameters in a function given by name, where `parts` has the `name_parts/1` of each."
+  @spec substitute_name(capability, %{non_neg_integer => tuple}) :: MapSet.t(capability)
+  def substitute_name({:mfa, module, name, count}, parts) do
+    modules = with({:param, index} <- module, do: elem(parts[index], 0), else: (_ -> [module]))
+    names = with({:param, index} <- name, do: elem(parts[index], 1), else: (_ -> [name]))
+    combine_names(modules, names, count)
+  end
+
+  defp parts(value, fun), do: value |> Enum.flat_map(fun) |> Enum.uniq()
+
+  defp module_part({{:atom, atom} = part, marks}),
+    do: if(marks != [] or alias?(atom), do: [part], else: [])
+
+  defp module_part({:opaque, capabilities}) do
+    Enum.flat_map(capabilities, fn
+      {:module, module} -> [{:atom, module}]
+      capability when capability in [:dynamic, :atom] -> [:unknown]
+      {:param, index} -> [{:param, index}]
+      {:returned, _, _} -> [:unknown]
+      _ -> []
+    end)
+  end
+
+  defp module_part(alternative), do: unknown_part(alternative)
+
+  # Often found instead of a name which is missing.
+  defp name_part({{:atom, atom}, _marks}) when atom in [nil, true, false], do: []
+  defp name_part({{:atom, _} = part, _marks}), do: [part]
+
+  defp name_part({:opaque, capabilities}) do
+    [:unknown | for({:param, index} <- capabilities, do: {:param, index})]
+  end
+
+  defp name_part(alternative), do: unknown_part(alternative)
+
+  # The path would be forgotten by widening, and there may be many.
+  defp unknown_part({{:sym, {:param, index}, _path}, _}), do: [{:param, index}]
+  defp unknown_part({{:sym, _, _}, _}), do: [:unknown]
+  defp unknown_part({{:kind, kind}, _}) when kind in [:atom, :data], do: [:unknown]
+  defp unknown_part(_alternative), do: []
+
+  # The least number of arguments in a list, `:any` if this may be one, or `nil` if it is none.
+  defp count(%{list: {:items, items}}), do: min(length(items), @max_items)
+  defp count(%{list: _}), do: 0
+
+  defp count(value) do
+    list? =
+      Enum.any?(value, fn {key, _} ->
+        key in [:opaque, {:kind, :data}] or match?({:sym, _, _}, key)
+      end)
+
+    if list?, do: :any
   end
 
   @doc "Forgets everything but the capabilities."
@@ -753,6 +871,9 @@ defmodule Ineffective.Value do
         result -> key |> flatten_alternative(payload) |> join(result)
       end
 
+    # Something has to be left of functions given by name, or a value could shrink when it is joined.
+    lost = MapSet.difference(capabilities(value), capabilities(flat))
+    flat = if MapSet.size(lost) == 0, do: flat, else: join(flat, opaque(lost))
     absorb(flat, %{})
   end
 

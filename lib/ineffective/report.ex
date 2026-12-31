@@ -67,7 +67,7 @@ defmodule Ineffective.Report do
       {:dispatch_struct, protocol, name} ->
         "#{inspect(protocol)}.#{name} for a struct of type #{subject}"
 
-      op when op in [:reach, :reach_known] ->
+      op when op in [:reach, :reach_known, :reach_assumed] ->
         "functions found in #{subject}"
     end
   end

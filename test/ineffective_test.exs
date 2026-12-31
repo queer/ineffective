@@ -863,8 +863,11 @@ defmodule IneffectiveTest do
     end
 
     test "agents have the effects of their functions" do
-      refute :fs in effects("def run, do: Agent.start_link(fn -> %{} end)")
-      assert :os in effects("def run, do: Agent.start_link(fn -> :os.getpid() end)")
+      refute :random in effects("def run, do: Agent.start_link(fn -> %{} end)")
+
+      assert :random in effects(
+               "def run, do: Agent.start_link(fn -> :erlang.unique_integer() end)"
+             )
 
       # A function given by its name could be replaced later on.
       assert :dynamic in effects("def run, do: Agent.start_link(File, :read, [\"a\"])")
@@ -896,8 +899,9 @@ defmodule IneffectiveTest do
       refute :dynamic in effects("def run(s), do: GenServer.call(s, :a)", "", {:run, 1})
     end
 
-    test "functions named in a message only count for who calls them, as :dynamic" do
-      refute :fs in effects("def run(a), do: Agent.cast(a, File, :read, [])", "", {:run, 1})
+    test "functions named in a message count for who sends it, and as :dynamic for who calls them" do
+      assert :fs in effects("def run(a), do: Agent.cast(a, File, :read, [])", "", {:run, 1})
+      refute :fs in effects("def run(a, f), do: Agent.cast(a, File, f, [])", "", {:run, 2})
 
       server = "def run, do: (receive do {m, f, a} -> apply(m, f, a) end)"
       assert :dynamic in effects(server)

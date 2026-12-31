@@ -202,7 +202,7 @@ ineffective: [
 ```
 
 Functions given to an assumed one count as called, so `Shop.Repo.transaction(fun)` still has the
-effects of `fun`. With `leaf: true` they are ignored, as they are for the defaults. **If that is
+effects of `fun`. So do those given as `{module, name, args}`. With `leaf: true` they are ignored, as they are for the defaults. **If that is
 wrong, their effects are missed**, and a new version of a library can make it wrong.
 
 An assumption is about calls. If the function belongs to the project, its own code is still checked.
@@ -238,11 +238,14 @@ Messages and state separate those who write from those who read:
   function found that way is only a `:hook`.
 - What a process does in response to a message is not attributed to the sender. `GenServer.call/2`
   only has the effects of talking to a process, such as `:message`.
-- A module, name and arguments given to a function with assumed effects are plain data as well. What
-  they stand for is missed, unlike a function such as `&Mod.fun/1`.
-- A module, name and arguments in a message are plain data, so calling them is `:dynamic`. This is how
-  supervisors start children and how tasks and agents run functions, which makes starting these
-  `:dynamic` as well.
+- A function can also be given as `{module, name, args}`, or as three values in a row, like supervisors
+  and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
+  is not known, it is missed when it is sent or stored, but `:dynamic` when it is given to a function
+  with assumed effects. Other ways to name one are missed, such as `{module, name}` or a map.
+- Whoever calls a function that was sent as `{module, name, args}` is `:dynamic`. This includes
+  starting a supervisor, a task or an agent.
+- Data which looks like `{module, name, args}` counts as such a function by mistake. In data with
+  very many of these, such as syntax trees, only some are looked at.
 
 Also:
 
