@@ -16,7 +16,7 @@ defmodule Ineffective.Cache do
   specifications or exports, as far as they were used, or its declared effects.
 
   Lines do not count as a change. Where functions were only moved, the origins of effects are
-  updated.
+  updated. If an effect has several origins, another one may be found than without a cache.
   """
 
   alias Ineffective.{Beam, Core, Effects, Solver}

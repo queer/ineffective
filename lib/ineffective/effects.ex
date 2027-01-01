@@ -69,16 +69,29 @@ defmodule Ineffective.Effects do
   def latent(op, head, args, origin),
     do: %{labels: %{}, latent: %{{op, head, []} => {args, origin}}}
 
-  @doc "Joins two sets. The origins of the first one are preferred."
+  @doc "Joins two sets. Of two origins the shorter one is kept, or else the one with the first site."
   def join(left, right) do
     %{
-      labels: Map.merge(right.labels, left.labels),
+      labels: Map.merge(left.labels, right.labels, fn _label, a, b -> shorter(a, b) end),
       latent:
-        Map.merge(left.latent, right.latent, fn _key, {args1, origin}, {args2, _} ->
-          {Enum.zip_with(args1, args2, &Value.join/2), origin}
+        Map.merge(left.latent, right.latent, fn _key, {args1, a}, {args2, b} ->
+          {Enum.zip_with(args1, args2, &Value.join/2), shorter(a, b)}
         end)
     }
   end
+
+  defp shorter(a, b) do
+    case compare_lengths(a, b) do
+      :lt -> a
+      :gt -> b
+      :eq -> min(a, b)
+    end
+  end
+
+  defp compare_lengths([_ | a], [_ | b]), do: compare_lengths(a, b)
+  defp compare_lengths([], []), do: :eq
+  defp compare_lengths([], _), do: :lt
+  defp compare_lengths(_, []), do: :gt
 
   @doc "Whether two sets have the same effects, no matter where these come from."
   def equal?(left, right) do

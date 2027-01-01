@@ -202,6 +202,25 @@ defmodule Ineffective.CacheTest do
     end
   end
 
+  test "the closest origin is found, whatever was known before", %{path: path} do
+    code = """
+    defmodule App do
+      def run(x), do: [Enum.map(x, fn y -> far(y) end), near(x)]
+      defp far(x), do: :erlang.display(x)
+      defp near(x), do: x
+    end
+    """
+
+    changed = String.replace(code, "near(x), do: x", "near(x), do: :erlang.display(x)")
+
+    for {version, line} <- [{code, 3}, {changed, 4}] do
+      modules = compile(version)
+      check = &Ineffective.check([App], [{"App", deny: [:io]}], options(modules, &1))
+      assert [%{site: {"sample.ex", ^line}}] = violations = check.(cache: path)
+      assert violations == check.([])
+    end
+  end
+
   test "changes around functions with assumptions are noticed", %{path: path} do
     app = """
     defmodule App do

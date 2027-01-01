@@ -167,7 +167,8 @@ defmodule Ineffective.Solver do
       end
 
     if is_map_key(solver.summaries, key) and same?(summary, previous) do
-      solver
+      # There may still be shorter origins.
+      put_in(solver.summaries[key].effects, summary.effects)
     else
       outdated = Map.get(solver.dependents, key, MapSet.new())
 
