@@ -12,6 +12,11 @@ defmodule Ineffective.Solver do
   # Summaries growing this many times lose their structure to speed up convergence.
   @max_updates 4
 
+  # What is left may still go back and forth between different forms, such as when a tuple is merged
+  # into an opaque value and appears again. Only few summaries grow this many times otherwise, and
+  # they then lose everything but their capabilities.
+  @max_widened 32
+
   # Besides functions, there are summaries for a function called with certain arguments, for one that
   # is called with nothing known about its arguments, for a function of any module or struct, and for
   # any function of a module.
@@ -142,8 +147,12 @@ defmodule Ineffective.Solver do
     solver = put_in(solver.updates[key], updates + 1)
     settled = bound(joined, &Value.normalize/1)
     # A summary which does not grow anymore keeps its structure, however long that took.
-    widen? = updates > @max_updates and not same?(settled, previous)
-    summary = if widen?, do: widen(joined, previous), else: settled
+    summary =
+      cond do
+        updates <= @max_updates or same?(settled, previous) -> settled
+        updates <= @max_widened -> bound(joined, &Value.flatten/1)
+        true -> forget(joined, previous)
+      end
 
     if is_map_key(solver.summaries, key) and same?(summary, previous) do
       solver
@@ -172,20 +181,27 @@ defmodule Ineffective.Solver do
     %{solver | dependents: dependents}
   end
 
-  # Without the previous summary, this could go back and forth forever.
-  defp widen(%{effects: effects, value: value}, previous) do
+  # Leaves only capabilities, and adds them to the previous ones. There is a limited number of them.
+  defp forget(%{effects: effects, value: value}, previous) do
     latent =
       Map.new(effects.latent, fn {key, {args, origin}} ->
         args =
           case previous.effects.latent do
-            %{^key => {before, _}} -> Enum.zip_with(args, before, &Value.flatten/2)
-            %{} -> Enum.map(args, &Value.flatten/1)
+            %{^key => {before, _}} -> Enum.zip_with(args, before, &forget_structure/2)
+            %{} -> Enum.map(args, &forget_structure(&1, Value.none()))
           end
 
         {key, {args, origin}}
       end)
 
-    %{effects: %{effects | latent: latent}, value: Value.flatten(value, previous.value)}
+    %{
+      effects: %{effects | latent: latent},
+      value: forget_structure(value, previous.value)
+    }
+  end
+
+  defp forget_structure(value, previous) do
+    if value == Value.none(), do: value, else: Value.widen({:values, [value, previous]})
   end
 
   defp bound(%{effects: effects, value: value}, fun) do
