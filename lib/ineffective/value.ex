@@ -49,7 +49,8 @@ defmodule Ineffective.Value do
       :struct         the name of an unknown struct
       {:param, index} whatever can be reached through a parameter
       {:returned, index, op}  whatever `op` returns if it calls a module reached through a parameter,
-                      such as `{:remote, name, arity}`
+                      such as `{:remote, name, arity}`, or a function for `:apply`. This is `:any` for
+                      several calls
       :dynamic        anything found in a message or in state, or data
       :function       a function which got here in another way, but is not known
       :results        whatever the functions among the capabilities return
@@ -592,11 +593,11 @@ defmodule Ineffective.Value do
       acc ->
         case capability do
           {:fun, _} -> acc
-          :results -> acc
           {:mfa, _, _, _} -> acc
           :named -> acc
           {:param, index} -> MapSet.put(acc, {:returned, index, op})
-          {:returned, _, _} -> MapSet.put(acc, capability)
+          # Only one call is remembered.
+          {:returned, index, _} -> MapSet.put(acc, {:returned, index, :any})
           _ -> acc |> MapSet.put(:dynamic) |> MapSet.put(:function)
         end
     end
@@ -725,7 +726,10 @@ defmodule Ineffective.Value do
   defp module_of_capability({:module, module}), do: [{:atom, module}]
   defp module_of_capability({:param, index}), do: [{:param, index}]
   defp module_of_capability({:returned, _, _}), do: [:unknown]
-  defp module_of_capability(capability) when capability in [:dynamic, :atom], do: [:unknown]
+
+  defp module_of_capability(capability) when capability in [:dynamic, :atom, :results],
+    do: [:unknown]
+
   defp module_of_capability(_capability), do: []
 
   # Often found instead of a name which is missing.
@@ -995,12 +999,18 @@ defmodule Ineffective.Value do
 
   defp absorb(value, binders) do
     Map.reject(value, fn
-      {{:atom, _}, _} -> is_map_key(value, {:kind, :atom})
-      {{:sym, _, [:deep]}, _} -> false
-      {{:sym, root, path}, _} -> covered_symbol?(value, root, path)
-      {key, payload} -> covered_by_opaque?(value, key, payload, binders)
+      {{:atom, _}, _} ->
+        is_map_key(value, {:kind, :atom})
+
+      {{:sym, root, path} = key, payload} ->
+        covered_symbol?(value, root, path) or covered_by_opaque?(value, key, payload, binders)
+
+      {key, payload} ->
+        covered_by_opaque?(value, key, payload, binders)
     end)
   end
+
+  defp covered_symbol?(_value, _root, [:deep]), do: false
 
   defp covered_symbol?(value, root, [{filter, _} | path])
        when filter in [:type, :not_type, :tag],
@@ -1009,7 +1019,7 @@ defmodule Ineffective.Value do
   defp covered_symbol?(value, root, _path), do: is_map_key(value, {:sym, root, [:deep]})
 
   defp covered_by_opaque?(%{opaque: capabilities}, key, payload, binders) when key != :opaque do
-    compound?(key) and
+    (compound?(key) or (result?(key) and :dynamic in capabilities)) and
       subset?(alternative_capabilities({key, payload}, binders), capabilities)
   end
 
@@ -1020,6 +1030,10 @@ defmodule Ineffective.Value do
     do: left == right or (MapSet.size(left) < MapSet.size(right) and MapSet.subset?(left, right))
 
   defp compound?(key), do: key in [:list, :map] or elem(key, 0) in [:tuple, :fun]
+
+  # The result of a callback may be anything if there is something unknown anyway. Without that, it
+  # is known better than its capabilities are.
+  defp result?(key), do: match?({:sym, {:result, _op, _head}, _path}, key)
 
   @doc "Drops the paths of symbolic values, which leaves at most one for every root."
   def merge_symbols(symbols) do

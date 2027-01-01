@@ -189,4 +189,107 @@ defmodule Ineffective.CallbackTest do
       assert_raise ArgumentError, fn -> Ineffective.check([Repo], [rule], options) end
     end
   end
+
+  describe "if the structure of a value is lost, calling" do
+    @returned """
+    defmodule Target do
+      defstruct [:a]
+      def run, do: File.rm!("a")
+    end
+
+    defmodule Maker do
+      def target, do: Target
+      def maker, do: Maker
+      def fun, do: fn -> Target end
+    end
+
+    defimpl String.Chars, for: Target do
+      def to_string(_), do: File.read!("a")
+    end
+    """
+
+    for {name, result, argument, use} <- [
+          {"a module returned by a callback", "x.(1)", "fn _ -> Target end", "y.run()"},
+          {"a module returned by a module", "x.target()", "Maker", "y.run()"},
+          {"what several modules return", "x.maker().target()", "Maker", "y.run()"},
+          {"what several callbacks return", "x.(1).(2)", "fn _ -> fn _ -> Target end end",
+           "y.run()"},
+          {"what a module from a callback returns", "x.(1).target()", "fn _ -> Maker end",
+           "y.run()"},
+          {"what a callback from a module returns", "x.fun().()", "Maker", "y.run()"},
+          {"a protocol with a returned struct", "x.(1)", "fn _ -> %Target{} end", "to_string(y)"},
+          {"a returned function", "x.(1)", "fn _ -> &Target.run/0 end", "y.()"},
+          {"a returned module, name and arguments", "x.(1)", "fn _ -> {Target, :run, []} end",
+           "with({m, f, a} <- y, do: apply(m, f, a))"}
+        ] do
+      test "#{name} has its effects" do
+        code = """
+        def run do
+          {{{{{{{{y}}}}}}}} = nested(#{unquote(argument)})
+          #{unquote(use)}
+        end
+
+        def nested(x), do: {{{{{{{{#{unquote(result)}}}}}}}}}
+        """
+
+        assert :fs in effects(code, @returned)
+      end
+    end
+
+    test "a function with another one has the effects of both" do
+      code = """
+      def run do
+        {{{{{{{{y}}}}}}}} = nested(fn f -> f.() end)
+        y.(fn -> File.rm!("a") end)
+      end
+
+      def nested(x), do: {{{{{{{{x}}}}}}}}
+      """
+
+      assert :fs in effects(code)
+    end
+
+    test "a function with a struct has the effects of its protocols" do
+      code = """
+      def run do
+        {{{{{{{{y}}}}}}}} = nested(fn x -> to_string(x) end)
+        y.(%Target{})
+      end
+
+      def nested(x), do: {{{{{{{{x}}}}}}}}
+      """
+
+      assert :fs in effects(code, @returned)
+    end
+
+    test "what a parameter returns has the effects known by the caller" do
+      code = """
+      def run, do: call_returned(fn _ -> Target end)
+
+      def call_returned(x) do
+        {{{{{{{{y}}}}}}}} = nested(x)
+        y.run()
+      end
+
+      def nested(x), do: {{{{{{{{x.(1)}}}}}}}}
+      """
+
+      assert :fs in effects(code, @returned)
+    end
+
+    test "what the result of a callback returns has its effects" do
+      code = """
+      def run do
+        {{{{{{{{x}}}}}}}} = returned(fn _ -> Maker end)
+        {{{{{{{{y}}}}}}}} = target(x)
+        y.run()
+      end
+
+      def returned(x), do: {{{{{{{{x.(1)}}}}}}}}
+      def target(x), do: {{{{{{{{x.target()}}}}}}}}
+      """
+
+      assert :fs in effects(code, @returned)
+    end
+  end
 end

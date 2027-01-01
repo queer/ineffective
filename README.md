@@ -242,6 +242,9 @@ Messages and state separate those who write from those who read:
   and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
   is not known, it is missed when it is sent or stored, but `:dynamic` when it is given to a function
   with assumed effects. Other ways to name one are missed, such as `{module, name}` or a map.
+- If the structure of a value is too large to keep, all that is known is what can be reached through it.
+  A function found there is called with unknown arguments. If it calls a module that is one of them,
+  as in `fn module -> module.run() end`, that call is missed.
 - Whoever calls a function that was sent as `{module, name, args}` is `:dynamic`. This includes
   starting a supervisor, a task or an agent.
 - Data which looks like `{module, name, args}` counts as such a function by mistake. In data with

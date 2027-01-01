@@ -76,6 +76,17 @@ defmodule Ineffective.NamedTest do
       assert :dynamic in infer("def run, do: Repo.tx({Process.get(:m), :pay, []})")
       assert :dynamic in infer("def run, do: step(Process.get(:m))\n#{step}")
       assert :dynamic in infer("def run, do: Repo.tx({Provider, Process.get(:f), []})")
+
+      # All that is known about the module is which function returns it.
+      assert :dynamic in infer("""
+             def run do
+               {{{{{{{{module}}}}}}}} = nested(fn _ -> Provider end)
+               Repo.tx({module, :pay, []})
+             end
+
+             def nested(f), do: {{{{{{{{f.(1)}}}}}}}}
+             """)
+
       assert :unavailable in infer("def run, do: Repo.tx({Missing, :pay, []})")
     end
 
