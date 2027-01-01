@@ -56,6 +56,9 @@ defmodule Ineffective.Value do
       :results        whatever the functions among the capabilities return
       {:mfa, module, name, count}  a module, a name and at least `count` arguments, see below
       :named          the same, but either the module or the name is not known
+      {:calls, call}  not part of a value, but tells what is done with it: modules among the other
+                      capabilities are called by `{:remote, name, arity}`, `:apply_mfa` or
+                      `{:apply_name, module}`
 
   Code cannot call a function it has no access to. Calling an opaque value can thus only have the
   effects of its capabilities and those of the arguments, which makes widening safe.
@@ -65,8 +68,9 @@ defmodule Ineffective.Value do
   A function is often given as `{module, name, args}`, such as in the specification of a child of a
   supervisor. So wherever these three are next to each other in a tuple or list, they are a
   capability. The first two are `{:atom, atom}`, `{:param, 0}` for anything in that parameter, or
-  `:unknown`. The number of arguments is `:any` if they may not even be a list. More arguments may be
-  added by whoever calls it.
+  `:unknown`. The number of arguments is `:any` if they may not even be a list, and `:separate` if
+  the module and the name are not next to each other. More arguments may be added by whoever calls
+  it.
   """
 
   @type t :: map
@@ -91,8 +95,9 @@ defmodule Ineffective.Value do
           | :dynamic
           | :function
           | :results
-          | {:mfa, mfa_part, mfa_part, count :: non_neg_integer | :any}
+          | {:mfa, mfa_part, mfa_part, count}
           | :named
+  @type count :: non_neg_integer | :any | :separate
   @type mfa_part :: {:atom, atom} | {:param, non_neg_integer} | :unknown
 
   # Limits for `normalize/1`. They bound the domain, and with it inference time. Raising them
@@ -553,7 +558,10 @@ defmodule Ineffective.Value do
         [other | keys ++ Map.values(fields)] |> union(binders) |> MapSet.union(structs)
 
       {{:fun, id} = key, captured} ->
-        MapSet.put(union(captured, Map.put_new(binders, key, &MapSet.new/0)), {:fun, id})
+        captured
+        |> union(Map.put_new(binders, key, &MapSet.new/0))
+        |> unite(separate_names(captured))
+        |> MapSet.put({:fun, id})
 
       {{:atom, name}, marks} ->
         if alias?(name), do: MapSet.new([{:module, name}]), else: union(marks, binders)
@@ -626,6 +634,21 @@ defmodule Ineffective.Value do
 
   def given_by_name(_values), do: MapSet.new()
 
+  @doc """
+  The same if the module and the name may be anywhere, as among captured variables.
+
+  Their number of arguments is `:separate`. This only matters to code that calls a function by name,
+  as in `fn -> apply(module, name, []) end`. Otherwise these are just two atoms.
+  """
+  @spec separate_names([t]) :: MapSet.t(capability)
+  def separate_names(values) do
+    values = Enum.with_index(values)
+
+    for {module, i} <- values, {name, j} <- values, i != j, reduce: MapSet.new() do
+      found -> unite(by_name(module, name, :separate), found)
+    end
+  end
+
   defp by_name(_module, _name, nil), do: MapSet.new()
 
   # There may be hundreds of modules, and this is asked for all fields of every tuple.
@@ -690,12 +713,16 @@ defmodule Ineffective.Value do
   defp combine(:unknown, :unknown, _count), do: []
   defp combine(:unknown, {:atom, _}, count), do: unknown_name(count)
   defp combine({:atom, _}, :unknown, count), do: unknown_name(count)
-  defp combine(module, name, :any) when :unknown in [module, name], do: []
+
+  defp combine(module, name, count)
+       when count in [:any, :separate] and :unknown in [module, name],
+       do: []
+
   defp combine(module, name, count), do: [{:mfa, module, name, count}]
 
   @doc "What is left of a function given by name if its name is lost."
-  @spec unknown_name(:any | non_neg_integer) :: [capability]
-  def unknown_name(:any), do: []
+  @spec unknown_name(count) :: [capability]
+  def unknown_name(count) when count in [:any, :separate], do: []
   def unknown_name(_count), do: [:named]
 
   @doc "The modules and the names of functions that may be found in a value."

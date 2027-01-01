@@ -78,17 +78,22 @@ defmodule Ineffective.Primitive do
   # It is the same as if no clause had matched.
   def call(state, {:erlang, :error, arity} = id, [reason | args]) do
     if arity == 1 or match?([none | _] when is_map_key(none, {:atom, :none}), args),
-      do: failure(state, id, raised(Value.atom(:error), reason)),
-      else: failure(state, id, [])
+      do: failure(state, id, raised(Value.atom(:error), reason), reason),
+      else: {Effects.none(), Value.none(), state}
   end
 
-  def call(state, {:erlang, :exit, 1} = id, _args), do: failure(state, id, [:exit])
-  def call(state, {:erlang, :throw, 1} = id, _args), do: failure(state, id, [:throw])
+  def call(state, {:erlang, :exit, 1} = id, [reason]), do: failure(state, id, [:exit], reason)
+  def call(state, {:erlang, :throw, 1} = id, [value]), do: failure(state, id, [:throw], value)
 
   def call(state, {:erlang, :raise, 3} = id, [class, reason, _stacktrace]),
-    do: failure(state, id, raised(class, reason))
+    do: failure(state, id, raised(class, reason), reason)
 
-  defp failure(state, id, labels), do: {Call.labels(labels, id), Value.none(), state}
+  # Functions in the reason may be called by whoever catches it, where nothing is known about it.
+  defp failure(state, id, labels, reason) do
+    error? = labels not in [[:throw], [:exit]]
+    {reached, state} = Call.raise_with(state, reason, error?)
+    {labels |> Call.labels(id) |> Effects.join(reached), Value.none(), state}
+  end
 
   @doc """
   The labels for raising an exception with a class and reason.

@@ -292,4 +292,103 @@ defmodule Ineffective.CallbackTest do
       assert :fs in effects(code, @returned)
     end
   end
+
+  describe "if the structure of a value is lost, a function in it" do
+    @given """
+    defmodule Target do
+      def run, do: File.rm!("a")
+      def fun, do: &Target.run/0
+      def target, do: Target
+      def pure, do: :ok
+    end
+    """
+
+    @lost """
+    def lost(x), do: (with {{{{{{{{x}}}}}}}} <- nested(x), do: x)
+    def nested(x), do: {{{{{{{{x}}}}}}}}
+    """
+
+    for {name, callback, arguments} <- [
+          {"a module", "fn m -> m.run() end", "Target"},
+          {"a module with a module", "fn m -> m.target().run() end", "Target"},
+          {"a module with a function", "fn m -> m.fun().() end", "Target"},
+          {"a name", "fn f -> apply(Target, f, []) end", ":run"},
+          {"a module and a name", "fn m, f -> apply(m, f, []) end", "Target, :run"},
+          {"a module, a name and arguments", "fn {m, f, a} -> apply(m, f, a) end",
+           "{Target, :run, []}"},
+          {"a function with a module", "fn f -> f.() end", "call_module(Target)"},
+          {"a function with a name", "fn f -> f.() end", "call_name({Target, :run, []})"}
+        ] do
+      test "calls #{name} it is given" do
+        code = """
+        def run, do: lost(#{unquote(callback)}).(#{unquote(arguments)})
+        def call_module(m), do: fn -> m.run() end
+        def call_name({m, f, a}), do: fn -> apply(m, f, a) end
+        """
+
+        assert_called(effects(@lost <> code, @given))
+      end
+    end
+
+    test "calls a module that depends on the caller" do
+      code = """
+      def run, do: call(Target)
+      def call(x), do: lost(fn m -> m.run() end).(x)
+      """
+
+      assert_called(effects(@lost <> code, @given))
+    end
+
+    test "may return a function of a module it is given" do
+      code = """
+      def run, do: call(Target).()
+      def call(x), do: lost(fn m -> m.fun() end).(x)
+      """
+
+      assert_called(effects(@lost <> code, @given))
+    end
+
+    test "only calls what it names" do
+      code = "def run, do: lost(fn m -> m.pure() end).(Target)"
+      assert effects(@lost <> code, @given) == []
+    end
+
+    test "is dynamic if many modules could be meant" do
+      modules = for i <- 1..5, do: "defmodule T#{i}, do: def(go, do: File.rm!(\"a\"))\n"
+      code = "def run, do: lost(fn {_, m} -> m.go() end).({[T1, T2, T3, T4, T5], T1})"
+      assert :dynamic in effects(@lost <> code, Enum.join(modules))
+    end
+
+    # It may be uncertain if only a name is known.
+    defp assert_called(effects), do: assert(:fs in effects, "missed in #{inspect(effects)}")
+  end
+
+  describe "a function carried by an exception" do
+    for {name, raise, pattern} <- [
+          {"thrown", "throw({:found, x})", ":throw, {:found, x}"},
+          {"given to exit", "exit({:found, x})", ":exit, {:found, x}"},
+          {"raised", "raise Failure, x: &Target.run/0", ":error, %Failure{x: x}"}
+        ] do
+      test "has its effects if it is #{name}" do
+        code = """
+        def run do
+          fail(&Target.run/0)
+        catch
+          #{unquote(pattern)} -> x.()
+        end
+
+        def fail(x), do: (_ = x; #{unquote(raise)})
+        """
+
+        assert :fs in effects(
+                 code,
+                 @given <> "defmodule Failure, do: defexception([:x, message: \"\"])"
+               )
+      end
+    end
+
+    test "has no effects if it is only a name" do
+      assert effects("def run, do: exit({:noproc, {Target, :run, []}})", @given) == [:exit]
+    end
+  end
 end

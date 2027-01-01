@@ -232,10 +232,12 @@ A result is wrong if one of these does not hold:
 - A handler does not pass `:erlang.raise/3` either what it caught or some unknown exception. The type
   of the latter is missed, which matters if an outer `rescue` selects by type.
 
-Messages and state separate those who write from those who read:
+Messages, state and exceptions separate those who write from those who read:
 
 - Sending or storing a function has the effects of that function, as somebody may call it. Calling a
   function found that way is only a `:hook`.
+- The same holds for exceptions. Throwing a function, or exiting with one, has its effects. So does
+  raising one, unless it comes from a parameter. Calling what was caught is only a `:hook`.
 - What a process does in response to a message is not attributed to the sender. `GenServer.call/2`
   only has the effects of talking to a process, such as `:message`.
 - A function can also be given as `{module, name, args}`, or as three values in a row, like supervisors
@@ -244,7 +246,9 @@ Messages and state separate those who write from those who read:
   with assumed effects. Other ways to name one are missed, such as `{module, name}` or a map.
 - If the structure of a value is too large to keep, all that is known is what can be reached through it.
   A function found there is called with unknown arguments. If it calls a module that is one of them,
-  as in `fn module -> module.run() end`, that call is missed.
+  as in `fn module -> module.run() end`, this is `:dynamic` if more than a few could be meant.
+  One thing is missed: what such a module returns, if it is given by a parameter, called in more than
+  three ways, and its result is used outside of that function.
 - Whoever calls a function that was sent as `{module, name, args}` is `:dynamic`. This includes
   starting a supervisor, a task or an agent.
 - Data which looks like `{module, name, args}` counts as such a function by mistake. In data with

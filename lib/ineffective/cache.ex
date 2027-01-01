@@ -21,7 +21,7 @@ defmodule Ineffective.Cache do
 
   alias Ineffective.{Beam, Core, Effects, Solver}
 
-  @version 10
+  @version 11
 
   # `inner` are the summaries which depend on the checked modules, and `dependents` which of these
   # use a given one. `modules` describes the checked modules, and `new?` tells whether these have
@@ -209,7 +209,9 @@ defmodule Ineffective.Cache do
 
   ## Validity
 
-  defp found?(beam, {_, _, _} = id), do: Beam.exported?(beam, id)
+  defp found?(beam, {module, _, _} = id),
+    do: Beam.exists?(beam, module) and Beam.may_export?(beam, id)
+
   defp found?(beam, module), do: Beam.exists?(beam, module)
 
   defp same_exporters?(beam, modules, {name, exporters}),

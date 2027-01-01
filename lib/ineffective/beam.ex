@@ -274,6 +274,19 @@ defmodule Ineffective.Beam do
     exported?
   end
 
+  @doc """
+  Whether a module has such a function, or may have one as the module is missing.
+
+  Other than `exported?/2`, this does not need the code of the module, which takes long to read.
+  """
+  @spec may_export?(t, mfa) :: boolean
+  def may_export?(beam, {module, name, arity} = id) do
+    exports = memoize(beam, {:defined, module}, fn -> MapSet.new(defined(beam, module)) end)
+    found? = {name, arity} in exports
+    if not found?, do: :ets.insert(beam.table, {{:missing, id}})
+    found? or not exists?(beam, module)
+  end
+
   @doc "All modules with a function of that name, and its arities. See also `limit_to/3`."
   @spec exporters(t, atom) :: %{module => [arity]}
   def exporters(beam, name) do
