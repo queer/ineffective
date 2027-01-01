@@ -18,6 +18,9 @@ defmodule Ineffective.Beam do
           loaded: MapSet.t(charlist) | :all
         }
 
+  # How many modules are read by a task.
+  @read_at_once 20
+
   # The types a protocol can be implemented for which are not structs.
   @built_in_types [
     Any,
@@ -61,7 +64,8 @@ defmodule Ineffective.Beam do
       end
 
     %__MODULE__{
-      table: :ets.new(__MODULE__, [:private]),
+      # Several processes read modules, see `read_all/2`.
+      table: :ets.new(__MODULE__, [:public]),
       index: Map.merge(Map.new(files), Map.new(modules))
     }
   end
@@ -150,6 +154,23 @@ defmodule Ineffective.Beam do
     memoize(beam, {:readable, module}, fn ->
       exists?(beam, module) and read(beam, module, beam.index[module])
     end)
+  end
+
+  @doc "Reads many modules at once. Others are read one by one when something is asked about them."
+  @spec read_all(t, [module]) :: :ok
+  def read_all(beam, modules) do
+    # All of them need this.
+    field_access(beam)
+
+    # Every task copies the index of all modules, which would take longer than to read a single one.
+    modules
+    |> Enum.chunk_every(@read_at_once)
+    |> Task.async_stream(
+      fn modules -> Enum.each(modules, &readable?(beam, &1)) end,
+      ordered: false,
+      timeout: :infinity
+    )
+    |> Stream.run()
   end
 
   @doc "A function in the intermediate language, or `nil`."
@@ -281,10 +302,12 @@ defmodule Ineffective.Beam do
   """
   @spec may_export?(t, mfa) :: boolean
   def may_export?(beam, {module, name, arity} = id) do
-    exports = memoize(beam, {:defined, module}, fn -> MapSet.new(defined(beam, module)) end)
-    found? = {name, arity} in exports
-    if not found?, do: :ets.insert(beam.table, {{:missing, id}})
-    found? or not exists?(beam, module)
+    memoize(beam, {:may_export, id}, fn ->
+      exports = memoize(beam, {:defined, module}, fn -> MapSet.new(defined(beam, module)) end)
+      found? = {name, arity} in exports
+      if not found?, do: :ets.insert(beam.table, {{:missing, id}})
+      found? or not exists?(beam, module)
+    end)
   end
 
   @doc "All modules with a function of that name, and its arities. See also `limit_to/3`."
@@ -383,21 +406,19 @@ defmodule Ineffective.Beam do
     type == nil or type in @built_in_types or exists?(beam, type)
   end
 
-  @doc "All implementations of a protocol, as modules, except for structs which do not exist."
-  @spec implementations(t, module) :: [module]
+  @doc "All implementations of a protocol by their type, except for structs which do not exist."
+  @spec implementations(t, module) :: %{(type :: module) => module}
   def implementations(beam, protocol) do
     memoize(beam, {:implementations, protocol}, fn ->
       prefix = "#{protocol}."
 
-      modules =
-        for {module, file} <- beam.index,
-            String.starts_with?(Atom.to_string(module), prefix),
-            attributes = attributes(file),
-            attributes[:__impl__][:protocol] == protocol,
-            used?(beam, attributes),
-            do: module
-
-      Enum.sort(modules)
+      for {module, file} <- beam.index,
+          String.starts_with?(Atom.to_string(module), prefix),
+          attributes = attributes(file),
+          attributes[:__impl__][:protocol] == protocol,
+          used?(beam, attributes),
+          into: %{},
+          do: {attributes[:__impl__][:for], module}
     end)
   end
 
@@ -434,6 +455,8 @@ defmodule Ineffective.Beam do
     end
   end
 
+  defp field_access(beam), do: memoize(beam, :field_access, &Core.field_access/0)
+
   defp read(beam, module, file) do
     with {:ok, {_, chunks}} <- :beam_lib.chunks(file, [:debug_info, :exports, :attributes]),
          {:debug_info_v1, backend, data} when data != :none <- chunks[:debug_info],
@@ -441,10 +464,8 @@ defmodule Ineffective.Beam do
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
       attributes = for form when elem(form, 0) == :attribute <- forms, do: form
 
-      field_access = memoize(beam, :field_access, &Core.field_access/0)
-
       functions =
-        for {id, function} <- Core.lower(core, &exists?(beam, &1), field_access),
+        for {id, function} <- Core.lower(core, &exists?(beam, &1), field_access(beam)),
             do: {{:function, id}, function}
 
       exports = for {name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}

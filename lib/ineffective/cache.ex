@@ -21,7 +21,7 @@ defmodule Ineffective.Cache do
 
   alias Ineffective.{Beam, Core, Effects, Solver}
 
-  @version 11
+  @version 12
 
   # `inner` are the summaries which depend on the checked modules, and `dependents` which of these
   # use a given one. `modules` describes the checked modules, and `new?` tells whether these have

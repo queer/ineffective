@@ -247,7 +247,7 @@ defmodule Ineffective.Value do
     {fields, join(other1, other2)}
   end
 
-  defp join_payload(:opaque, left, right), do: MapSet.union(left, right)
+  defp join_payload(:opaque, left, right), do: unite(left, right)
   defp join_payload({:atom, _}, left, right), do: if(left == [], do: right, else: left)
   defp join_payload(_key, left, right), do: zip_join(left, right)
 
@@ -617,22 +617,35 @@ defmodule Ineffective.Value do
     end
   end
 
-  # Most values have no capabilities at all, which makes this worthwhile.
+  # Most values have no capabilities at all, and others often have the same. If nothing is added, this
+  # returns the same term instead of a copy, as comparing it to others is much faster then.
   defp unite(left, right) do
     cond do
-      MapSet.size(left) == 0 -> right
+      MapSet.size(left) == 0 or left == right -> right
       MapSet.size(right) == 0 -> left
-      true -> MapSet.union(left, right)
+      true -> left |> MapSet.union(right) |> same_as(left, right)
+    end
+  end
+
+  defp same_as(united, left, right) do
+    cond do
+      MapSet.size(united) == MapSet.size(left) -> left
+      MapSet.size(united) == MapSet.size(right) -> right
+      true -> united
     end
   end
 
   @doc "The functions given as a module, a name and arguments which are next to each other."
   @spec given_by_name([t]) :: MapSet.t(capability)
   def given_by_name([module, name, args | _] = values) do
-    unite(by_name(module, name, count(args)), given_by_name(tl(values)))
+    unite(by_name(module, name, count(args)), given_by_name(skip_same(values)))
   end
 
   def given_by_name(_values), do: MapSet.new()
+
+  # Once their structure is lost, all fields of a large record have the same value.
+  defp skip_same([same, same, same | [same | _] = values]), do: skip_same([same, same | values])
+  defp skip_same([_ | values]), do: values
 
   @doc """
   The same if the module and the name may be anywhere, as among captured variables.
@@ -1071,7 +1084,7 @@ defmodule Ineffective.Value do
 
   @doc "The same, but also drops what was called to get a result."
   def merge_roots(symbols) do
-    for {{:sym, root, _path}, args} <- symbols, reduce: none() do
+    for {{:sym, root, _path}, args} <- symbols, reduce: Map.take(symbols, [:opaque]) do
       result ->
         root = with {:returned, index, _op} <- root, do: {:returned, index, :any}
         join(result, %{{:sym, root, [:deep]} => args})

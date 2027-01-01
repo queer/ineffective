@@ -774,15 +774,17 @@ defmodule Ineffective.Call do
     tuple: Tuple
   }
 
+  @data_types Map.values(@type_modules) -- [Function]
+
   # The name of a type in implementations of protocols.
   defp type_module(key), do: @type_modules[Value.type(key)]
 
   defp dispatch(state, protocol, type, name, args) do
-    implementation = Module.concat(protocol, type)
+    implementations = Beam.implementations(state.beam, protocol)
 
     cond do
-      implementation in Beam.implementations(state.beam, protocol) ->
-        remote(state, implementation, name, args)
+      is_map_key(implementations, type) ->
+        remote(state, implementations[type], name, args)
 
       Beam.fallback_to_any?(state.beam, protocol) ->
         remote(state, Module.concat(protocol, Any), name, args)
@@ -829,30 +831,25 @@ defmodule Ineffective.Call do
   defp implementations(state, protocol, capabilities) do
     implementations = Beam.implementations(state.beam, protocol)
     unknown? = :dynamic in capabilities or :struct in capabilities
+    any_struct? = unknown? and map_size(implementations) <= @max_modules
 
     relevant =
-      if unknown? and length(implementations) <= @max_modules do
-        implementations -- structs(protocol, [Function] -- function_type(capabilities))
-      else
-        relevant = MapSet.new(structs(protocol, types(capabilities)))
-        Enum.filter(implementations, &(&1 in relevant))
-      end
+      for {type, module} <- implementations, of_type?(type, capabilities, any_struct?), do: module
 
-    {relevant, unknown? and length(relevant) < length(implementations)}
+    {relevant, unknown? and length(relevant) < map_size(implementations)}
   end
 
-  # The types a value with these capabilities is known to have, as in implementations of protocols.
-  defp types(capabilities) do
-    # A module may have been used to create a struct.
-    structs = for {kind, name} when kind in [:struct, :module] <- capabilities, do: name
-    data = Map.values(@type_modules) -- [Function]
-    function_type(capabilities) ++ structs ++ [Any | data]
-  end
+  # Whether a value with these capabilities may have a type, as in implementations of protocols.
+  defp of_type?(Any, _capabilities, _any_struct?), do: true
 
-  defp function_type(capabilities),
-    do: if(Enum.any?(capabilities, &match?({:fun, _}, &1)), do: [Function], else: [])
+  defp of_type?(Function, capabilities, _any_struct?),
+    do: Enum.any?(capabilities, &match?({:fun, _}, &1))
 
-  defp structs(protocol, types), do: Enum.map(types, &Module.concat(protocol, &1))
+  defp of_type?(type, _capabilities, _any_struct?) when type in @data_types, do: true
+
+  # A module may have been used to create a struct.
+  defp of_type?(type, capabilities, any_struct?),
+    do: any_struct? or {:struct, type} in capabilities or {:module, type} in capabilities
 
   ## Reachable functions
 
@@ -913,7 +910,10 @@ defmodule Ineffective.Call do
     origin = [{@here, {:latent, :reach}}]
     latent = &Effects.latent(op, &1, [Value.opaque(Enum.concat(&2, calls))], origin)
 
-    on_symbols = for symbol <- symbols, do: latent.(Value.symbol(symbol), [])
+    # There may be dozens of ways to call a module. What these return is kept in a single effect.
+    {returned, params} = Enum.split_with(symbols, &match?({:returned, _, _}, &1))
+    on_returned = if returned == [], do: [], else: [latent.(Value.opaque(), returned)]
+    on_params = for symbol <- params, do: latent.(Value.symbol(symbol), [])
 
     on_names =
       for {:mfa, module, name, count} = named when count != :separate <- known,
@@ -922,7 +922,8 @@ defmodule Ineffective.Call do
 
     unknown = if op == :reach_assumed and :named in capabilities, do: [unknown_name()], else: []
 
-    {Enum.reduce(on_symbols ++ on_names ++ unknown, effects, &Effects.join(&2, &1)), value, state}
+    more = on_returned ++ on_params ++ on_names ++ unknown
+    {Enum.reduce(more, effects, &Effects.join(&2, &1)), value, state}
   end
 
   # Adds the functions which are given by name.
@@ -1397,7 +1398,7 @@ defmodule Ineffective.Call do
 
       # Looks for modules at run time, until the protocol is consolidated.
       name == :impl_for and Beam.protocol?(state.beam, module) ->
-        implementations = Beam.implementations(state.beam, module)
+        implementations = Map.values(Beam.implementations(state.beam, module))
         {Effects.none(), Value.join(Enum.map([nil | implementations], &Value.atom/1)), state}
 
       Beam.function?(state.beam, id) ->
@@ -1919,16 +1920,21 @@ defmodule Ineffective.Call do
       {value, state}
     end
 
-    {value, state} = fixpoint(next, value, @max_unfold, state)
+    {value, state} = fixpoint(next, Value.normalize(value), @max_unfold, state)
     {effects, _value, state} = call.(value, state)
     {effects, value, state}
   end
 
   defp fixpoint(call, previous, steps, state) do
     {value, state} = call.(previous, state)
-    value = previous |> Value.join(value) |> Value.normalize()
-    value = if steps > 0, do: value, else: Value.flatten(value)
+    joined = Value.join(previous, value)
 
-    if value == previous, do: {value, state}, else: fixpoint(call, value, steps - 1, state)
+    if joined == previous do
+      {previous, state}
+    else
+      value = Value.normalize(joined)
+      value = if steps > 0, do: value, else: Value.flatten(value)
+      if value == previous, do: {value, state}, else: fixpoint(call, value, steps - 1, state)
+    end
   end
 end

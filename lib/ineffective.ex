@@ -102,6 +102,7 @@ defmodule Ineffective do
     callbacks = Policy.with_callbacks(rules)
 
     with_beam(modules, options, callbacks, fn beam, assumed, declared ->
+      Beam.read_all(beam, modules)
       Enum.each(modules, &Declaration.validate!(beam, &1, known))
 
       functions =

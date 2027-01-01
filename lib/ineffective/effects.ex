@@ -247,7 +247,8 @@ defmodule Ineffective.Effects do
   end
 
   @doc """
-  Merges latent effects of the same kind that depend on the same parameter.
+  Merges latent effects of the same kind that depend on the same parameter, or on what is returned
+  by any of them.
 
   This forgets on which part of the parameter they depend, and what is handled around only some
   of them.
@@ -255,7 +256,10 @@ defmodule Ineffective.Effects do
   def merge_latent(effects) do
     {on_parameters, latent} =
       Map.split_with(effects.latent, fn {{_, head, _}, _} ->
-        match?([{:sym, root, _}] when elem(root, 0) in [:param, :returned], Map.keys(head))
+        case Map.keys(head) do
+          [{:sym, root, _}] -> elem(root, 0) in [:param, :returned]
+          keys -> keys == [:opaque]
+        end
       end)
 
     merged =

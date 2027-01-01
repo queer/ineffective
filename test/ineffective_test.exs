@@ -87,6 +87,16 @@ defmodule IneffectiveTest do
       assert [{:apply, _, []}] = Map.keys(effects.latent)
     end
 
+    test "the signature tells how functions are found in parameters" do
+      code = "def run(module), do: send(self(), {module.one(), module.two(1)})"
+      id = {Sample, :run, 1}
+      modules = compile("defmodule Sample do\n#{code}\nend")
+      %{^id => effects} = Ineffective.infer([id], modules: modules)
+
+      assert Ineffective.Report.signature(id, effects) =~
+               "- functions found in what is returned by something in argument 1\n"
+    end
+
     test "functions are followed through data structures" do
       assert effects("def run, do: %{f: fn -> :erlang.display(1) end}.f.()") == [:io]
       assert effects("def run, do: hd([fn -> :erlang.display(1) end]).()") == [:io]

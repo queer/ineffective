@@ -3,7 +3,7 @@ defmodule Ineffective.Report do
   Describes effects and where they come from.
   """
 
-  alias Ineffective.Effects
+  alias Ineffective.{Effects, Value}
 
   @doc "Formats a function."
   def function({module, {:fn, name, arity, _}, _}),
@@ -24,7 +24,9 @@ defmodule Ineffective.Report do
 
     latent =
       effects.latent
-      |> Enum.map(fn {{op, head, handled}, _} -> latent(op, head) <> handled(handled) end)
+      |> Enum.flat_map(fn {{op, head, handled}, {args, _}} ->
+        for symbol <- symbols(head, args), do: latent(op, symbol) <> handled(handled)
+      end)
       |> Enum.uniq()
       |> Enum.sort()
 
@@ -44,8 +46,16 @@ defmodule Ineffective.Report do
   defp handled_effect({:in_process, effect}), do: "#{inspect(effect)} in the same process"
   defp handled_effect(effect), do: inspect(effect)
 
-  defp latent(op, head) do
-    [{:sym, root, path}] = Map.keys(head)
+  # Effects of functions in what is returned by a module have all that is returned as an argument.
+  defp symbols(%{opaque: _}, args) do
+    for {:returned, _, _} = returned <- Value.capabilities({:values, args}),
+        symbol <- Map.keys(Value.symbol(returned)),
+        do: symbol
+  end
+
+  defp symbols(head, _args), do: Map.keys(head)
+
+  defp latent(op, {:sym, root, path}) do
     subject = subject(root, path)
 
     case op do
