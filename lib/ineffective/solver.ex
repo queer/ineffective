@@ -208,8 +208,17 @@ defmodule Ineffective.Solver do
   defp summarize(state, {:variant, id, selection}), do: summarize(state, id, selection)
   defp summarize(state, id), do: summarize(state, id, %{})
 
-  defp summarize(state, id, selection) do
-    Eval.summary(state, Beam.function(state.beam, id), selection)
+  defp summarize(state, {_, _, arity} = id, selection) do
+    function = Beam.function(state.beam, id)
+
+    # Only a function to analyse is native, as others are called without a summary.
+    if Beam.native?(state.beam, id) do
+      args = for index <- 0..(arity - 1)//1, do: Value.param(index)
+      {effects, value, state} = Call.invoke(state, id, args)
+      {Call.locate(effects, function.site), value, state}
+    else
+      Eval.summary(state, function, selection)
+    end
   end
 
   defp declare(state, {:variant, id, _selection}, effects), do: declare(state, id, effects)

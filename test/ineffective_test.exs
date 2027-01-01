@@ -533,6 +533,12 @@ defmodule IneffectiveTest do
       assert effects("def run, do: Missing.go(&:erlang.display/1)") == [:io, :unavailable]
     end
 
+    test "to native code, or being native, is :native" do
+      native = "def add(_, _), do: :erlang.nif_error(:not_loaded)"
+      assert effects("def run(x), do: add(x, 1)\n#{native}", "", {:run, 1}) == [:native]
+      assert effects(native, "", {:add, 2}) == [:native]
+    end
+
     test "to an atom that is data fails" do
       assert effects("def run, do: go(:name)\ndefp go(m), do: m.go()") == []
     end
