@@ -143,7 +143,7 @@ defmodule Ineffective.Solver do
     settled = bound(joined, &Value.normalize/1)
     # A summary which does not grow anymore keeps its structure, however long that took.
     widen? = updates > @max_updates and not same?(settled, previous)
-    summary = if widen?, do: bound(joined, &Value.flatten/1), else: settled
+    summary = if widen?, do: widen(joined, previous), else: settled
 
     if is_map_key(solver.summaries, key) and same?(summary, previous) do
       solver
@@ -170,6 +170,22 @@ defmodule Ineffective.Solver do
       end
 
     %{solver | dependents: dependents}
+  end
+
+  # Without the previous summary, this could go back and forth forever.
+  defp widen(%{effects: effects, value: value}, previous) do
+    latent =
+      Map.new(effects.latent, fn {key, {args, origin}} ->
+        args =
+          case previous.effects.latent do
+            %{^key => {before, _}} -> Enum.zip_with(args, before, &Value.flatten/2)
+            %{} -> Enum.map(args, &Value.flatten/1)
+          end
+
+        {key, {args, origin}}
+      end)
+
+    %{effects: %{effects | latent: latent}, value: Value.flatten(value, previous.value)}
   end
 
   defp bound(%{effects: effects, value: value}, fun) do

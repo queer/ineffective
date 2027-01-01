@@ -50,6 +50,21 @@ defmodule Ineffective.ValueTest do
     end
   end
 
+  test "widening keeps what was known before, even if joining has lost it" do
+    given = fn names ->
+      names = names |> Enum.map(&Value.atom/1) |> Value.join()
+      Value.tuple([Value.atom(Some), names, Value.items([])])
+    end
+
+    previous = given.([:f])
+    joined = Value.join(previous, given.(for n <- 1..20, do: :"f#{n}"))
+    named = Value.capabilities(previous)
+
+    # So many names are not told apart anymore.
+    refute MapSet.subset?(named, Value.capabilities(joined))
+    assert MapSet.subset?(named, Value.capabilities(Value.flatten(joined, previous)))
+  end
+
   test "normalizing is idempotent" do
     for a <- samples(), b <- samples() do
       value = Value.normalize(Value.tuple([Value.join(a, b)]))

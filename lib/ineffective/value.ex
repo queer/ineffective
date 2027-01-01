@@ -880,15 +880,22 @@ defmodule Ineffective.Value do
   Forgets the structure of a value except for its type.
 
   The type decides whether it can be called, and which implementation of a protocol is used.
+  Nothing that can be reached through `previous` gets lost.
   """
-  def flatten(value) do
+  def flatten(value, previous \\ %{}) do
     flat =
       for {key, payload} <- limit_width(value), reduce: none() do
         result -> key |> flatten_alternative(payload) |> join(result)
       end
 
     # Something has to be left of functions given by name, or a value could shrink when it is joined.
-    lost = MapSet.difference(capabilities(value), capabilities(flat))
+    # Joining may already have lost some, see `combine_names/3`.
+    lost =
+      value
+      |> capabilities()
+      |> unite(capabilities(previous))
+      |> MapSet.difference(capabilities(flat))
+
     flat = if MapSet.size(lost) == 0, do: flat, else: join(flat, opaque(lost))
     absorb(flat, %{})
   end
