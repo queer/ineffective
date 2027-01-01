@@ -263,6 +263,10 @@ How long this takes the first time depends on what is reached: from a second for
 structures to several minutes for everything which starts processes or sockets. Assumptions about
 functions many others depend on are the best way to reduce it.
 
+The Mix tasks only consider the applications of your project. If you call `Ineffective.infer/2` or
+`Ineffective.check/3` yourself, give them `:applications`. Otherwise, a dynamic call may be one to
+any module in the code path, including Mix, ExUnit and all of OTP.
+
 Results are kept in `_build`. After a change to the project, only the changed functions and what
 depends on them are analysed again, which mostly takes seconds. There are exceptions:
 

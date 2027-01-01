@@ -627,8 +627,49 @@ defmodule Ineffective.Value do
 
   defp by_name(_module, _name, nil), do: MapSet.new()
 
-  defp by_name(module, name, count),
-    do: combine_names(parts(module, &module_part/1), parts(name, &name_part/1), count)
+  # There may be hundreds of modules, and this is asked for all fields of every tuple.
+  defp by_name(module, name, count) do
+    case some_modules(module) do
+      [] ->
+        MapSet.new()
+
+      modules when length(modules) > @max_combinations ->
+        if Enum.any?(name, &(name_part(&1) != [])),
+          do: MapSet.new(unknown_name(count)),
+          else: MapSet.new()
+
+      modules ->
+        combine_names(modules, parts(name, &name_part/1), count)
+    end
+  end
+
+  # As many as it takes to have too many, or else all.
+  defp some_modules(module) do
+    Enum.reduce_while(module, [], fn alternative, found ->
+      found =
+        case alternative do
+          {:opaque, capabilities} -> some_modules(capabilities, found)
+          _ -> Enum.uniq(found ++ module_part(alternative))
+        end
+
+      if length(found) > @max_combinations, do: {:halt, found}, else: {:cont, found}
+    end)
+  end
+
+  defp some_modules(capabilities, found) do
+    Enum.reduce_while(capabilities, found, fn capability, found ->
+      case module_of_capability(capability) do
+        [part] when length(found) <= @max_combinations ->
+          {:cont, if(part in found, do: found, else: [part | found])}
+
+        [_part] ->
+          {:halt, found}
+
+        [] ->
+          {:cont, found}
+      end
+    end)
+  end
 
   # Few functions are given by a value of so many. This is other data, such as a syntax tree.
   defp combine_names(modules, names, count)
@@ -676,17 +717,16 @@ defmodule Ineffective.Value do
   defp module_part({{:atom, atom} = part, marks}),
     do: if(marks != [] or alias?(atom), do: [part], else: [])
 
-  defp module_part({:opaque, capabilities}) do
-    Enum.flat_map(capabilities, fn
-      {:module, module} -> [{:atom, module}]
-      capability when capability in [:dynamic, :atom] -> [:unknown]
-      {:param, index} -> [{:param, index}]
-      {:returned, _, _} -> [:unknown]
-      _ -> []
-    end)
-  end
+  defp module_part({:opaque, capabilities}),
+    do: Enum.flat_map(capabilities, &module_of_capability/1)
 
   defp module_part(alternative), do: unknown_part(alternative)
+
+  defp module_of_capability({:module, module}), do: [{:atom, module}]
+  defp module_of_capability({:param, index}), do: [{:param, index}]
+  defp module_of_capability({:returned, _, _}), do: [:unknown]
+  defp module_of_capability(capability) when capability in [:dynamic, :atom], do: [:unknown]
+  defp module_of_capability(_capability), do: []
 
   # Often found instead of a name which is missing.
   defp name_part({{:atom, atom}, _marks}) when atom in [nil, true, false], do: []

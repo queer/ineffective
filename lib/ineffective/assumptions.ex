@@ -37,6 +37,29 @@ defmodule Ineffective.Assumptions do
        {":file.path_script/2", [:fs, :dynamic]},
        {":file.path_script/3", [:fs, :dynamic]}
      ]},
+    {"evaluate or compile code which is given as data, and may do anything. Error messages and " <>
+       "configuration files lead there from almost everywhere. Inferring what the interpreter and " <>
+       "the compiler do by themselves takes most of the time, and adds nothing to `:dynamic` for " <>
+       "a rule which denies it. Other effects are not listed.",
+     [
+       {":erl_eval.expr/2", [:dynamic]},
+       {":erl_eval.expr/3", [:dynamic]},
+       {":erl_eval.expr/4", [:dynamic]},
+       {":erl_eval.expr/5", [:dynamic]},
+       {":erl_eval.exprs/2", [:dynamic]},
+       {":erl_eval.exprs/3", [:dynamic]},
+       {":erl_eval.exprs/4", [:dynamic]},
+       {":erl_eval.expr_list/2", [:dynamic]},
+       {":erl_eval.expr_list/3", [:dynamic]},
+       {":erl_eval.expr_list/4", [:dynamic]},
+       {":erl_eval.match_clause/4", [:dynamic]},
+       {":compile.forms/1", [:dynamic]},
+       {":compile.forms/2", [:dynamic]},
+       {":compile.noenv_forms/2", [:dynamic]},
+       {":compile.file/1", [:fs, :dynamic]},
+       {":compile.file/2", [:fs, :dynamic]},
+       {":compile.noenv_file/2", [:fs, :dynamic]}
+     ]},
     {"allow to debug every `GenServer` and the like. Files it is told to write a log to, " <>
        "functions for debugging, which can be installed in a running process, and " <>
        "`c:GenServer.code_change/3` are missed.",

@@ -54,6 +54,13 @@ defmodule Ineffective.AssumptionsTest do
     assert infer(code, options) == [:os]
   end
 
+  test "tell apart what evaluates code from what only prepares it" do
+    assert :dynamic in infer("def run, do: :erl_eval.exprs([], [])")
+    assert infer("def run, do: :compile.forms([])") == [:dynamic]
+    assert infer("def run, do: :compile.file(~c\"a\")") == [:dynamic, :fs]
+    assert infer("def run, do: :erl_eval.add_binding(:X, 1, :erl_eval.new_bindings())") == []
+  end
+
   test "do not hide functions which are called later" do
     halt = "fn _ -> :erlang.halt() end"
     assert :os in infer("def run, do: :sys.replace_state(self(), #{halt})")
