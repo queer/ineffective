@@ -41,7 +41,7 @@ defmodule Mix.Tasks.Compile.Ineffective do
   @recursive true
   @manifest "compile.ineffective"
   @manifest_version 1
-  @cache "compile.ineffective.libraries"
+  @cache "compile.ineffective.summaries"
 
   @impl true
   def run(_args) do

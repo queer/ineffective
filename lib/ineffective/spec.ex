@@ -119,7 +119,7 @@ defmodule Ineffective.Spec do
   # The parameters and the result of a function, as values with parts that are `@unknown`.
   defp shapes(beam, id) do
     Beam.memoize(beam, {:shapes, id}, fn ->
-      case specs(beam, id) do
+      case Beam.ask(beam, {:spec, id}) do
         [] ->
           {[], @unknown}
 
@@ -127,21 +127,6 @@ defmodule Ineffective.Spec do
           {params, results} = specs |> Enum.map(&shape(beam, id, &1)) |> Enum.unzip()
           {Enum.zip_with(params, &Value.join/1), Value.join(results)}
       end
-    end)
-  end
-
-  defp specs(beam, {module, name, arity}) do
-    for {:attribute, _, :spec, {{^name, ^arity}, specs}} <- Beam.forms(beam, module),
-        spec <- specs,
-        do: spec
-  end
-
-  defp types(beam, module) do
-    Beam.memoize(beam, {:types, module}, fn ->
-      for {:attribute, _, kind, {name, type, params}}
-          when kind in [:type, :typep, :opaque, :nominal] <- Beam.forms(beam, module),
-          into: %{},
-          do: {{name, length(params)}, type}
     end)
   end
 
@@ -245,7 +230,7 @@ defmodule Ineffective.Spec do
   defp value(_type, _env, _depth), do: @unknown
 
   defp named_type(module, name, arity, env, depth) do
-    case types(env.beam, module) do
+    case Beam.ask(env.beam, {:types, module}) do
       %{{^name, ^arity} => type} ->
         value(type, %{env | module: module, vars: %{}}, depth - 1)
 

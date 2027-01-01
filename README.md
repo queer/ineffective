@@ -257,12 +257,19 @@ Also:
 
 ## Cost
 
-Only functions with a rule that denies something are analysed, together with all they call. Results
-for dependencies are kept in `_build` until one of them changes.
+Only functions with a rule that denies something are analysed, together with all they call.
 
 How long this takes the first time depends on what is reached: from a second for plain data
 structures to several minutes for everything which starts processes or sockets. Assumptions about
 functions many others depend on are the best way to reduce it.
+
+Results are kept in `_build`. After a change to the project, only the changed functions and what
+depends on them are analysed again, which mostly takes seconds. There are exceptions:
+
+- A change to a dependency, Elixir, OTP or the configuration discards all results.
+- A change to types, specifications or declared effects discards all that depend on the project.
+- Some functions can be reached from Elixir or OTP through dynamic calls, such as callbacks and
+  implementations of protocols. Changing what these use can take almost as long as the first time.
 
 ## Development
 

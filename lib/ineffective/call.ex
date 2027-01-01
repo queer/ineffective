@@ -619,7 +619,7 @@ defmodule Ineffective.Call do
   """
   def any_function_summary(state, module, arity) do
     exports =
-      for {_, count} = export <- Beam.exports(state.beam, module),
+      for {_, count} = export <- Beam.ask(state.beam, {:exports, module}),
           arity in [count, :any],
           do: export
 
@@ -640,7 +640,7 @@ defmodule Ineffective.Call do
         element = Value.elements(Map.new([alternative]))
 
         if Beam.readable?(state.beam, module) do
-          arities = for {^name, arity} <- Beam.exports(state.beam, module), do: arity
+          arities = for {^name, arity} <- Beam.ask(state.beam, {:exports, module}), do: arity
           each(state, arities, &remote(&2, module, name, List.duplicate(element, &1)))
         else
           unavailable(state, module, [element])
@@ -701,6 +701,8 @@ defmodule Ineffective.Call do
 
       # A function which is known not to exist has no effects.
       %{^module => assumption} ->
+        Beam.ask(state.beam, {:exports, module})
+
         if Beam.function?(state.beam, id) or not Beam.readable?(state.beam, module),
           do: assumption
 
@@ -889,7 +891,7 @@ defmodule Ineffective.Call do
     Beam.memoize(state.beam, named, fn ->
       exports =
         cond do
-          Beam.readable?(state.beam, module) -> Beam.exports(state.beam, module)
+          Beam.readable?(state.beam, module) -> Beam.ask(state.beam, {:exports, module})
           Beam.exists?(state.beam, module) -> Beam.defined(state.beam, module)
           true -> []
         end
@@ -1120,7 +1122,7 @@ defmodule Ineffective.Call do
     known_name? = Enum.all?(name, &match?({{:atom, _}, _}, &1))
     known_count? = Enum.all?(args, &match?({:list, {:items, _}}, &1))
 
-    for {exported, arity} <- Beam.exports(state.beam, module),
+    for {exported, arity} <- Beam.ask(state.beam, {:exports, module}),
         not known_name? or is_map_key(name, {:atom, exported}),
         not known_count? or match?(%{list: {_, items}} when length(items) == arity, args),
         do: {module, exported, arity}

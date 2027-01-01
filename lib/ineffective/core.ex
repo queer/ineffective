@@ -101,11 +101,12 @@ defmodule Ineffective.Core do
   @spec lower(:cerl.c_module(), (atom -> boolean), mfa) :: %{id => function_ir}
   def lower(core, module?, field_access) do
     module = core |> :cerl.module_name() |> :cerl.concrete()
-    {core, _} = :cerl_trees.label(core)
 
     for {var, fun} <- :cerl.module_defs(core), reduce: %{} do
       functions ->
         {name, arity} = :cerl.var_name(var)
+        # Labels tell anonymous functions apart. They do not depend on the rest of the module.
+        {fun, _} = :cerl_trees.label(fun)
 
         scope = %{
           module: module,
@@ -124,6 +125,35 @@ defmodule Ineffective.Core do
         lift({module, name, arity}, [], fun, scope, functions)
     end
   end
+
+  @doc "Separates a function from the sites in it, which change if anything is moved in its file."
+  @spec split_sites(function_ir) :: {map, [site]}
+  def split_sites(%{site: site, body: body} = function) do
+    {body, sites} = split_sites(body, [site])
+    {%{function | site: nil, body: body}, sites}
+  end
+
+  defp split_sites({kind, _} = expr, sites) when kind in [:value, :const, :var], do: {expr, sites}
+
+  defp split_sites({op, site, target, args}, sites) when op in [:apply, :primop] do
+    {[target, args], sites} = split_sites([target, args], [site | sites])
+    {{op, nil, target, args}, sites}
+  end
+
+  defp split_sites({:call, site, module, name, args}, sites) do
+    {[module, name, args], sites} = split_sites([module, name, args], [site | sites])
+    {{:call, nil, module, name, args}, sites}
+  end
+
+  defp split_sites(exprs, sites) when is_list(exprs),
+    do: Enum.map_reduce(exprs, sites, &split_sites/2)
+
+  defp split_sites(expr, sites) when is_tuple(expr) do
+    {parts, sites} = expr |> Tuple.to_list() |> split_sites(sites)
+    {List.to_tuple(parts), sites}
+  end
+
+  defp split_sites(other, sites), do: {other, sites}
 
   @doc """
   The function which is called in place of the given one after compilation, mostly the same one.

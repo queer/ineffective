@@ -28,7 +28,13 @@ defmodule Ineffective.Solver do
           | {:any_function, module, arity | :any}
   @type summaries :: %{key => Call.summary()}
 
-  # `dependents` tells which summaries use a given one.
+  # `dependents` tells which summaries use a given one. Of those known before, this is only needed
+  # if they may get outdated, see `Ineffective.Cache`.
+  @type known :: %{
+          :summaries => summaries,
+          :dependents => %{key => MapSet.t(key)},
+          optional(atom) => term
+        }
   @type result :: %{
           :summaries => summaries,
           :dependents => %{key => MapSet.t(key)},
@@ -43,17 +49,23 @@ defmodule Ineffective.Solver do
   `declared` maps functions to effects they have or handle in addition to that.
   `known` are summaries which were computed before, including everything they depend on.
   """
-  @spec run(Beam.t(), [Ineffective.Core.id()], map, Declaration.t(), summaries) :: result
-  def run(beam, roots, assumed \\ %{}, declared \\ %{}, known \\ %{}) do
+  @spec run(Beam.t(), [Ineffective.Core.id()], map, Declaration.t(), known) :: result
+  def run(
+        beam,
+        roots,
+        assumed \\ %{},
+        declared \\ %{},
+        known \\ %{summaries: %{}, dependents: %{}}
+      ) do
     solver = %{
       beam: beam,
       assumed: assumed,
       declared: declared,
-      summaries: known,
+      summaries: known.summaries,
       lasting: %Memo{},
       updates: %{},
       # Which summaries use a given one.
-      dependents: %{},
+      dependents: known.dependents,
       # Summaries to compute again.
       outdated: MapSet.new(),
       # Which latent effects of a summary are merged as there are too many, see `Call.crowded/2`.

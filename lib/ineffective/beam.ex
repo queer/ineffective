@@ -156,6 +156,55 @@ defmodule Ineffective.Beam do
   @spec function(t, Core.id()) :: Core.function_ir() | nil
   def function(beam, {module, _, _} = id), do: lookup(beam, module, {:function, id}, nil)
 
+  @doc "All functions of a module in the intermediate language, including anonymous ones."
+  @spec functions(t, module) :: [{Core.id(), Core.function_ir()}]
+  def functions(beam, module) do
+    for id <- lookup(beam, module, {:functions, module}, []), do: {id, function(beam, id)}
+  end
+
+  @doc """
+  What can be known about a module as a whole without asking, see `ask/2`: its declarations, whether
+  it is a protocol or implements one, and its functions if nothing else is known.
+  """
+  @spec interface(t, module) :: term
+  def interface(beam, module) do
+    attributes = Keyword.take(attributes(beam.index[module]), [:__impl__, :__protocol__])
+    unreadable = if not readable?(beam, module), do: Enum.sort(defined(beam, module))
+    {declarations(beam, module), attributes, unreadable}
+  end
+
+  @type question :: {:exports, module} | {:spec, mfa} | {:types, module}
+
+  @doc """
+  Returns something about a module that is not part of what its functions do: what it exports, the
+  specification of a function or the definitions of its types.
+
+  Results may depend on the answer, so `asked/1` returns all questions.
+  """
+  @spec ask(t, question) :: term
+  def ask(beam, question), do: memoize(beam, {:asked, question}, fn -> answer(beam, question) end)
+
+  @doc "All questions given to `ask/2`."
+  @spec asked(t) :: [question]
+  def asked(beam), do: List.flatten(:ets.match(beam.table, {{:asked, :"$1"}, :_}))
+
+  defp answer(beam, {:exports, module}), do: exports(beam, module)
+
+  defp answer(beam, {:spec, {module, name, arity}}) do
+    for {:attribute, _, :spec, {{^name, ^arity}, specs}} <- forms(beam, module),
+        spec <- specs,
+        do: without_sites(spec)
+  end
+
+  defp answer(beam, {:types, module}) do
+    for {:attribute, _, kind, {name, type, params}}
+        when kind in [:type, :typep, :opaque, :nominal] <- forms(beam, module),
+        into: %{},
+        do: {{name, length(params)}, without_sites(type)}
+  end
+
+  defp without_sites(type), do: :erl_parse.map_anno(fn _ -> 0 end, type)
+
   # How far a parameter is followed that is merely passed on.
   @max_passed 3
 
@@ -396,6 +445,7 @@ defmodule Ineffective.Beam do
 
       :ets.insert(beam.table, [
         {{:exports, module}, chunks[:exports]},
+        {{:functions, module}, for({{:function, id}, _} <- functions, do: id)},
         {{:forms, module}, attributes},
         {{:declarations, module}, declarations}
       ])
