@@ -1,6 +1,9 @@
 defmodule Ineffective.CoreTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureIO
+  import Ineffective.EffectCase, only: [erlang_forms: 1]
+
   alias Ineffective.Beam
 
   # The compiler reuses names of variables in these.
@@ -12,6 +15,29 @@ defmodule Ineffective.CoreTest do
     for module <- @modules, id <- functions(beam, module) do
       %{params: params, body: body} = Beam.function(beam, id)
       assert check(body, MapSet.new(params)) == :ok, inspect(id)
+    end
+  end
+
+  test "warnings about a module do not matter" do
+    code = ["-module(noisy).", "-export([f/0]).", "f() -> erlang:display(1)."]
+    options = "[verbose, report_warnings, warn_missing_spec, warnings_as_errors]"
+    [module | rest] = erlang_forms(code)
+
+    for {attributes, compiled_with} <- [
+          {erlang_forms(["-compile(#{options})."]), []},
+          {[], [:report_warnings, :warn_missing_spec, :warnings_as_errors]}
+        ] do
+      debug_info = {:erl_abstract_code, {[module | attributes ++ rest], compiled_with}}
+      {:ok, :noisy, binary} = :compile.forms([module | rest], debug_info: debug_info)
+
+      output =
+        capture_io(fn ->
+          id = {:noisy, :f, 0}
+          assert %{^id => effects} = Ineffective.infer([id], modules: [noisy: binary])
+          assert Map.keys(effects.labels) == [:io]
+        end)
+
+      assert output == ""
     end
   end
 

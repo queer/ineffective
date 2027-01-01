@@ -35,6 +35,15 @@ defmodule Ineffective.EffectCase do
   """
   def without_raise(labels), do: labels -- [:raise]
 
+  @doc "Parses Erlang code with one form in every string."
+  def erlang_forms(lines) do
+    for line <- lines do
+      {:ok, tokens, _} = line |> String.to_charlist() |> :erl_scan.string()
+      {:ok, form} = :erl_parse.parse_form(tokens)
+      form
+    end
+  end
+
   @doc "Compiles code into a list of `{module, binary}`. The modules are not kept in memory."
   def compile(code) do
     options = Code.compiler_options()

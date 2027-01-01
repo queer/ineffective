@@ -205,6 +205,15 @@ defmodule Ineffective.Beam do
 
   defp without_sites(type), do: :erl_parse.map_anno(fn _ -> 0 end, type)
 
+  @irrelevant_options [
+    :inline,
+    :verbose,
+    :report,
+    :report_errors,
+    :report_warnings,
+    :warnings_as_errors
+  ]
+
   # How far a parameter is followed that is merely passed on.
   @max_passed 3
 
@@ -415,7 +424,7 @@ defmodule Ineffective.Beam do
   defp read(beam, module, file) do
     with {:ok, {_, chunks}} <- :beam_lib.chunks(file, [:debug_info, :exports, :attributes]),
          {:debug_info_v1, backend, data} when data != :none <- chunks[:debug_info],
-         {:ok, core} <- backend.debug_info(:core_v1, module, without_inlining(data), []),
+         {:ok, core} <- backend.debug_info(:core_v1, module, with_relevant_options(data), []),
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
       attributes = for form when elem(form, 0) == :attribute <- forms, do: form
 
@@ -459,26 +468,27 @@ defmodule Ineffective.Beam do
     end
   end
 
-  # Otherwise, some calls would already be replaced by the body of the called function, and with
-  # them the effects declared for it.
-  defp without_inlining({:elixir_v1, %{compile_opts: options} = definition, specs}),
-    do: {:elixir_v1, %{definition | compile_opts: not_inlining(options)}, specs}
+  # With inlining, some calls would already be replaced by the body of the called function, and with
+  # them the effects declared for it. Warnings were up to whoever compiled the module. They would be
+  # printed, or even treated as errors.
+  defp with_relevant_options({:elixir_v1, %{compile_opts: options} = definition, specs}),
+    do: {:elixir_v1, %{definition | compile_opts: relevant_options(options)}, specs}
 
-  defp without_inlining({forms, options}) when is_list(forms) do
+  defp with_relevant_options({forms, options}) when is_list(forms) do
     forms =
       Enum.map(forms, fn
         {:attribute, line, :compile, options} ->
-          {:attribute, line, :compile, options |> List.wrap() |> not_inlining()}
+          {:attribute, line, :compile, options |> List.wrap() |> relevant_options()}
 
         form ->
           form
       end)
 
-    {forms, not_inlining(options)}
+    {forms, relevant_options(options)}
   end
 
-  defp without_inlining(data), do: data
+  defp with_relevant_options(data), do: data
 
-  defp not_inlining(options),
-    do: Enum.reject(options, &(&1 == :inline or match?({:inline, _}, &1)))
+  defp relevant_options(options),
+    do: Enum.reject(options, &(&1 in @irrelevant_options or match?({:inline, _}, &1)))
 end

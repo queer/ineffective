@@ -155,21 +155,17 @@ defmodule Ineffective.DeclarationTest do
 
     test "work in Erlang" do
       forms =
-        for line <- [
-              "-module(billing).",
-              "-export([charge/1, free/1]).",
-              "-compile({inline, [internal/1]}).",
-              "-ineffective({{internal, 1}, [billing], []}).",
-              "-ineffective({{other, 1}, [other], []}).",
-              "charge(X) -> internal(X).",
-              "free(X) -> X.",
-              "internal(X) -> X.",
-              "other(X) -> X."
-            ] do
-          {:ok, tokens, _} = line |> String.to_charlist() |> :erl_scan.string()
-          {:ok, form} = :erl_parse.parse_form(tokens)
-          form
-        end
+        erlang_forms([
+          "-module(billing).",
+          "-export([charge/1, free/1]).",
+          "-compile({inline, [internal/1]}).",
+          "-ineffective({{internal, 1}, [billing], []}).",
+          "-ineffective({{other, 1}, [other], []}).",
+          "charge(X) -> internal(X).",
+          "free(X) -> X.",
+          "internal(X) -> X.",
+          "other(X) -> X."
+        ])
 
       {:ok, module, binary, _} = :compile.forms(forms, [:debug_info, :return])
       ids = [{module, :charge, 1}, {module, :free, 1}]

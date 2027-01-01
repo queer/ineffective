@@ -80,6 +80,8 @@ defmodule Ineffective.Effects do
     }
   end
 
+  defp shorter(same, same), do: same
+
   defp shorter(a, b) do
     case compare_lengths(a, b) do
       :lt -> a
