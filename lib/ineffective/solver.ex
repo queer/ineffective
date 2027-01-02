@@ -14,7 +14,7 @@ defmodule Ineffective.Solver do
   alias Ineffective.{Beam, Call, Declaration, Effects, Eval, Memo, Value}
 
   # Summaries growing this many times lose their structure to speed up convergence.
-  @max_updates 4
+  @max_updates 3
 
   # What is left may still go back and forth between different forms, such as when a tuple is merged
   # into an opaque value and appears again. Only few summaries grow this many times otherwise, and
@@ -124,7 +124,8 @@ defmodule Ineffective.Solver do
     solver.outdated
     |> Enum.filter(&(solver.positions[&1] >= position))
     # The most recent ones are likely used by the others. Those updated least often come first, so
-    # that all members of a group proceed evenly.
+    # that all members of a group proceed evenly. Completing the most recent ones first would be
+    # faster for most groups, but hardly ends for those with thousands of functions.
     |> Enum.min_by(&{solver.updates[&1], -solver.positions[&1]}, fn -> nil end)
     |> case do
       nil ->

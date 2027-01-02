@@ -61,6 +61,8 @@ defmodule Ineffective.Assumptions do
        {":compile.noenv_file/2", [:fs, :dynamic]},
        # Turns the debug info of a module written in Elixir into Erlang.
        {":elixir_erl.debug_info/4", [:dynamic]},
+       # The same for code, such as what a macro returns.
+       {":elixir_erl_pass.translate/3", [:dynamic]},
        {"Code.eval_string/3", [:dynamic]},
        {"Code.eval_quoted/3", [:dynamic]},
        {"Code.eval_quoted_with_env/4", [:dynamic]},
