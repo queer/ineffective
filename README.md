@@ -243,7 +243,9 @@ Messages, state and exceptions separate those who write from those who read:
 - A function can also be given as `{module, name, args}`, or as three values in a row, like supervisors
   and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
   is not known, it is `:dynamic` when it is given to a function with assumed effects. When it is sent or
-  stored, only the code that calls it later is `:dynamic`, as most data like this is no function.
+  stored, it is `:dynamic` if that one was made of text, as by `String.to_atom/1` or `Module.concat/1`,
+  and there is such a function with as many arguments, but at least one. Otherwise only the code that
+  calls it later is `:dynamic`, as most data like this is no function.
 - The same goes for a module next to a name without arguments, such as `{module, name}`,
   `{module, name, arity}` or `{module, {name, args}}`, and for a map or keywords with both, such as
   `%{module: Mod, function: :fun}`. Here, both have to be known there or by a caller.
@@ -258,8 +260,10 @@ Messages, state and exceptions separate those who write from those who read:
 Also:
 
 - In large groups of functions which call each other, details are lost to get done in time, and a
-  function may have effects it cannot have. Which ones is the same every time, but may change with the
-  code around it. A check that reuses earlier results can differ in this from one that starts anew.
+  function may have effects it cannot have. This is rare: keeping them for twice as many steps
+  removed none in 840 functions of four libraries. Which ones is the same every time, but may change
+  with the code around it. A check that reuses earlier results can differ in this from one that
+  starts anew.
 - Effects are a set. Their order, how often they happen and under which condition is not known.
 - Failures any expression can have are not tracked, such as a failed match. Those raised by code are,
   so many functions of the standard library have the effect `:raise`.

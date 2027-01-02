@@ -170,6 +170,49 @@ defmodule Ineffective.NamedTest do
     refute :unavailable in labels
   end
 
+  test "are unknown functions in a message if their module or name is made of text" do
+    assert :dynamic in infer(
+             "def run, do: send(self(), {Module.concat([Process.get(:x)]), :start_link, [1]})"
+           )
+
+    assert :dynamic in infer(
+             "def run, do: send(self(), {Worker, String.to_atom(Process.get(:x)), [1]})"
+           )
+
+    steps = "def step(m, f), do: :ets.insert(:table, {:key, {m, f, [1]}})"
+
+    assert :dynamic in infer(
+             "def run, do: step(String.to_atom(Process.get(:x)), :start_link)\n#{steps}"
+           )
+
+    assert :dynamic in infer(
+             "def run, do: step(Worker, String.to_existing_atom(Process.get(:x)))\n#{steps}"
+           )
+
+    assert :dynamic in infer("""
+           def run do
+             module = Module.concat([Process.get(:x)])
+             spawn(fn -> send(:peer, {module, :start_link, [1]}) end)
+           end
+           """)
+  end
+
+  test "are plain data in a message if no function fits, or if there are no arguments" do
+    for data <- [
+          "{String.to_atom(Process.get(:x)), :no_such_function, [1]}",
+          "{String.to_atom(Process.get(:x)), :start_link, [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
+          "{Worker, String.to_atom(Process.get(:x)), [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
+          "{:ok, String.to_atom(Process.get(:x)), [1]}",
+          "{String.to_atom(Process.get(:x)), String.to_atom(Process.get(:x)), [1]}",
+          # As in syntax trees.
+          "{String.to_atom(Process.get(:x)), :start_link, []}",
+          "{Worker, String.to_atom(Process.get(:x)), []}",
+          "{node(), :start_link, [1]}"
+        ] do
+      refute :dynamic in infer("def run, do: send(self(), #{data})"), data
+    end
+  end
+
   test "results of a given module are those of the function with as many parameters" do
     others = """
     defmodule Maker do
