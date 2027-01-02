@@ -257,6 +257,9 @@ Messages, state and exceptions separate those who write from those who read:
 
 Also:
 
+- In large groups of functions which call each other, details are lost to get done in time, and a
+  function may have effects it cannot have. Which ones is the same every time, but may change with the
+  code around it. A check that reuses earlier results can differ in this from one that starts anew.
 - Effects are a set. Their order, how often they happen and under which condition is not known.
 - Failures any expression can have are not tracked, such as a failed match. Those raised by code are,
   so many functions of the standard library have the effect `:raise`.

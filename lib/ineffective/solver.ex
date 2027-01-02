@@ -5,6 +5,10 @@ defmodule Ineffective.Solver do
   Summaries of recursive functions depend on themselves, so they are computed as the least
   fixpoint: every summary starts out empty, and a function is evaluated again whenever the summary
   of something it uses has grown. This ends as summaries only grow and the domain is finite.
+
+  Summaries which grow too often lose details, so in large groups of recursive functions, the result
+  depends on the order of evaluation. Functions are followed in the order of their names, as that of
+  a set differs between runs of the VM.
   """
 
   alias Ineffective.{Beam, Call, Declaration, Effects, Eval, Memo, Value}
@@ -76,7 +80,9 @@ defmodule Ineffective.Solver do
       next_position: 0
     }
 
-    Enum.reduce(roots, solver, fn root, solver ->
+    roots
+    |> Enum.sort()
+    |> Enum.reduce(solver, fn root, solver ->
       {solver, _} = follow(solver, root)
       solver
     end)
@@ -148,7 +154,9 @@ defmodule Ineffective.Solver do
       |> add_dependencies(key, depends)
       |> update(key, previous, %{effects: effects, value: Value.join(previous.value, value)})
 
-    Enum.reduce(depends, {solver, :none}, fn dependency, {solver, lowest} ->
+    depends
+    |> Enum.sort()
+    |> Enum.reduce({solver, :none}, fn dependency, {solver, lowest} ->
       {solver, position} = follow(solver, dependency)
       {solver, min(lowest, position)}
     end)

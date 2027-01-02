@@ -17,4 +17,16 @@ defmodule Ineffective.SolverTest do
     assert %{summaries: %{^id => %{effects: %{labels: %{unavailable: _}}}}} =
              Solver.run(beam, [id])
   end
+
+  test "the order of functions does not change anything" do
+    beam = Beam.new()
+    functions = for {name, arity} <- Beam.exports(beam, :gb_trees), do: {:gb_trees, name, arity}
+    assert functions != []
+
+    [summaries, others] =
+      for functions <- [Enum.sort(functions), functions |> Enum.sort() |> Enum.reverse()],
+          do: Solver.run(beam, functions).summaries
+
+    assert summaries == others
+  end
 end
