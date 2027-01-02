@@ -179,6 +179,7 @@ have assumed effects by default, which are used instead of inferring them:
 | `:logger`, which `Logger` uses | `:io` | effects of handlers, filters and formatters |
 | `:file`, which `File` uses | `:fs` | messages to the process which does the work |
 | debugging support in every `GenServer` | `:message`, `:process`, `:exit` | debug functions and logs, `code_change/3` |
+| `Code.eval_string/3`, `Code.compile_file/2`, `:erl_eval`, `:compile`, and the like | `:dynamic`, and `:fs` for files | effects of the interpreter and the compiler |
 | `:HashDict`, `:HashSet` | none | nothing: these do not exist, but are still mentioned in Elixir |
 
 `Ineffective.Assumptions` has the complete list and the reasons. It is the only place which knows

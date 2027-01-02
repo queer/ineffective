@@ -428,6 +428,17 @@ defmodule IneffectiveTest do
       assert effects(code) == [:dynamic, :message]
     end
 
+    test "to a module whose name is made of text" do
+      for module <- [
+            "Module.concat(\"Lo\", \"ud\")",
+            "Module.concat([\"Loud\"])",
+            "String.to_atom(\"Elixir.Loud\")",
+            "String.to_existing_atom(\"Elixir.Loud\")",
+            "List.to_atom(~c\"Elixir.Loud\")"
+          ],
+          do: assert(:io in effects("def run, do: #{module}.go(1)", @loud), module)
+    end
+
     test "to an unknown module considers all modules with such a function" do
       others = @loud <> "\ndefmodule Quiet do\ndef go(_), do: self()\nend"
 

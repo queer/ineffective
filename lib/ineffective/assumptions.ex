@@ -58,7 +58,25 @@ defmodule Ineffective.Assumptions do
        {":compile.noenv_forms/2", [:dynamic]},
        {":compile.file/1", [:fs, :dynamic]},
        {":compile.file/2", [:fs, :dynamic]},
-       {":compile.noenv_file/2", [:fs, :dynamic]}
+       {":compile.noenv_file/2", [:fs, :dynamic]},
+       # Turns the debug info of a module written in Elixir into Erlang.
+       {":elixir_erl.debug_info/4", [:dynamic]},
+       {"Code.eval_string/3", [:dynamic]},
+       {"Code.eval_quoted/3", [:dynamic]},
+       {"Code.eval_quoted_with_env/4", [:dynamic]},
+       {"Code.eval_file/2", [:fs, :dynamic]},
+       {"Code.compile_string/2", [:dynamic]},
+       {"Code.compile_quoted/2", [:dynamic]},
+       {"Code.compile_file/2", [:fs, :dynamic]},
+       {"Code.require_file/2", [:fs, :dynamic]},
+       {":elixir.eval_forms/3", [:dynamic]},
+       {":elixir.eval_forms/4", [:dynamic]},
+       {":elixir.eval_quoted/3", [:dynamic]},
+       {":elixir.eval_quoted/4", [:dynamic]},
+       {":elixir_compiler.string/3", [:dynamic]},
+       {":elixir_compiler.quoted/3", [:dynamic]},
+       {":elixir_compiler.file/2", [:fs, :dynamic]},
+       {":elixir_module.compile/6", [:dynamic]}
      ]},
     {"allow to debug every `GenServer` and the like. Files it is told to write a log to, " <>
        "functions for debugging, which can be installed in a running process, and " <>

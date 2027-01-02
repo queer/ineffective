@@ -58,6 +58,9 @@ defmodule Ineffective.AssumptionsTest do
     assert :dynamic in infer("def run, do: :erl_eval.exprs([], [])")
     assert infer("def run, do: :compile.forms([])") == [:dynamic]
     assert infer("def run, do: :compile.file(~c\"a\")") == [:dynamic, :fs]
+    assert infer("def run, do: Code.eval_string(\"1\")") == [:dynamic]
+    assert infer("def run, do: Code.compile_file(\"a\")") == [:dynamic, :fs]
+    assert :dynamic in infer("def run, do: Module.create(A, [], [])")
     assert infer("def run, do: :erl_eval.add_binding(:X, 1, :erl_eval.new_bindings())") == []
   end
 

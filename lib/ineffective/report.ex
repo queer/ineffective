@@ -141,6 +141,7 @@ defmodule Ineffective.Report do
   defp callee(id), do: "calls #{function(id)}"
 
   defp unknown(:apply_mfa), do: "calls a module that cannot be determined"
+  defp unknown(:apply), do: "calls a function that cannot be determined"
   defp unknown({:apply_name, module}), do: "calls an unknown function of #{inspect(module)}"
 
   defp unknown({:any_module, name, arity}),

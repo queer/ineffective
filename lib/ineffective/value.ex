@@ -351,8 +351,11 @@ defmodule Ineffective.Value do
   defp possible_atom?(key, _expected), do: possible_type?(key, :atom)
 
   # A map with this key is assumed to be a struct, so its name is known to be one.
-  defp struct_name(capabilities),
-    do: capabilities |> Enum.map(&if(&1 == :dynamic, do: :struct, else: &1)) |> opaque()
+  defp struct_name(capabilities) do
+    if :dynamic in capabilities,
+      do: capabilities |> MapSet.delete(:dynamic) |> MapSet.put(:struct) |> opaque(),
+      else: opaque(capabilities)
+  end
 
   defp applicable?(path, selector) do
     case selector do
@@ -972,7 +975,11 @@ defmodule Ineffective.Value do
       end
 
     # Something has to be left of functions given by name, or a value could shrink when it is joined.
-    lost = MapSet.difference(capabilities(value), capabilities(flat))
+    before = capabilities(value)
+    left = capabilities(flat)
+
+    # These are mostly equal, and there may be hundreds of them.
+    lost = if before == left, do: MapSet.new(), else: MapSet.difference(before, left)
     flat = if MapSet.size(lost) == 0, do: flat, else: join(flat, opaque(lost))
     absorb(flat, %{})
   end

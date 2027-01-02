@@ -115,7 +115,14 @@ defmodule Ineffective.Call do
 
   # Functions can also be passed on as part of a binary.
   @serialize [:term_to_binary, :term_to_iovec]
-  @deserialize :binary_to_term
+  @deserialize [
+    :binary_to_term,
+    # The name of a module, which does not have to appear anywhere else.
+    :binary_to_atom,
+    :binary_to_existing_atom,
+    :list_to_atom,
+    :list_to_existing_atom
+  ]
 
   # Capabilities which are only known by the caller.
   defguardp is_symbol(capability)
@@ -900,7 +907,7 @@ defmodule Ineffective.Call do
 
     {symbols, known} =
       capabilities
-      |> MapSet.difference(MapSet.new(@anything))
+      |> without(@anything)
       |> Enum.split_with(&is_symbol/1)
 
     # Whoever gets a function may also call what it returns.
@@ -1265,7 +1272,10 @@ defmodule Ineffective.Call do
   end
 
   defp known(state, capabilities),
-    do: capabilities |> MapSet.difference(MapSet.new(@anything)) |> with_named(state)
+    do: capabilities |> without(@anything) |> with_named(state)
+
+  # The same as `MapSet.difference/2`, but that looks at every element of a large set.
+  defp without(capabilities, some), do: Enum.reduce(some, capabilities, &MapSet.delete(&2, &1))
 
   defp called_available(state, closure, uses) do
     cond do
@@ -1314,7 +1324,7 @@ defmodule Ineffective.Call do
       for value <- [value, {:values, [Value.opaque(calls) | passed_on]}] do
         value
         |> Value.capabilities()
-        |> MapSet.difference(MapSet.new([{:param, @given}, {:param, @captured}]))
+        |> without([{:param, @given}, {:param, @captured}])
         # The call returning this is latent, so `use_available/2` adds it.
         |> MapSet.reject(&match?({:returned, _, _}, &1))
         |> Enum.flat_map(&if(depends?(&1), do: forget_parameters(&1), else: [&1]))
@@ -1482,10 +1492,10 @@ defmodule Ineffective.Call do
     labels = if Native.constant?(id, args), do: [], else: Native.labels(id) || [:native]
     capabilities = Value.capabilities({:values, args})
 
-    # Functions without effects can only return what they are given. Other functions could return
-    # something that was stored or sent earlier.
+    # Functions without effects can only return what they are given, unless they make something else of
+    # text or data. Other functions could return something that was stored or sent earlier.
     unknown =
-      if labels == [] and name != @deserialize,
+      if labels == [] and name not in @deserialize,
         do: Value.opaque(capabilities),
         else: Value.opaque([:dynamic])
 
@@ -1562,10 +1572,8 @@ defmodule Ineffective.Call do
   def limit_latent(state, %{labels: labels, latent: latent}, _crowded)
       when is_map_key(labels, :dynamic) do
     # Unknown code may call whatever it can reach, so there is no point in being more specific.
-    capabilities =
-      for {{_, head, _}, {args, _}} <- latent, reduce: MapSet.new() do
-        all -> MapSet.union(all, Value.capabilities({:values, [head | args]}))
-      end
+    values = Enum.flat_map(latent, fn {{_, head, _}, {args, _}} -> [head | args] end)
+    capabilities = Value.capabilities({:values, values})
 
     available = MapSet.filter(capabilities, &(match?({:fun, _}, &1) or match?({:param, _}, &1)))
     # Such as the specification of a child returned by its module.
