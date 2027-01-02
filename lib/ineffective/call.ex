@@ -115,9 +115,14 @@ defmodule Ineffective.Call do
 
   # Functions can also be passed on as part of a binary.
   @serialize [:term_to_binary, :term_to_iovec]
-  # Atoms made of text can be the name of a module, which does not have to appear anywhere else.
-  @make_atom [:binary_to_atom, :binary_to_existing_atom, :list_to_atom, :list_to_existing_atom]
-  @deserialize [:binary_to_term | @make_atom]
+  @deserialize [
+    :binary_to_term,
+    # The name of a module, which does not have to appear anywhere else.
+    :binary_to_atom,
+    :binary_to_existing_atom,
+    :list_to_atom,
+    :list_to_existing_atom
+  ]
 
   # Capabilities which are only known by the caller.
   defguardp is_symbol(capability)
@@ -958,7 +963,7 @@ defmodule Ineffective.Call do
 
     unknown =
       if (op == :reach_assumed and :named in capabilities) or
-           Enum.any?(known, &made_function?(state, &1)),
+           Enum.any?(known, &unknown_function?(state, &1)),
          do: [unknown_name()],
          else: []
 
@@ -976,10 +981,11 @@ defmodule Ineffective.Call do
   end
 
   defp with_missing(capabilities, state) do
-    for {:mfa, {:atom, module}, {:atom, name}, count} when is_integer(count) <- capabilities,
+    for {:mfa, {:atom, module}, {:atom, name}, count} when count not in [:any, :separate] <-
+          capabilities,
         not Beam.exists?(state.beam, module),
         into: capabilities,
-        do: {:fun, {module, name, count}}
+        do: {:fun, {module, name, if(count == :list, do: 0, else: count)}}
   end
 
   # A name such as `MyApp.Table` does not have to be one of a module.
@@ -1001,15 +1007,15 @@ defmodule Ineffective.Call do
     end
   end
 
-  # Whether a name made of text, next to another one and arguments, can be that of a function.
-  defp made_function?(state, {:mfa, :made, {:atom, name}, count}) do
+  # Whether there is a function to which the part that is known belongs.
+  defp unknown_function?(state, {:mfa, :unknown, {:atom, name}, count}) do
     Enum.any?(Beam.exporters(state.beam, name), fn {_module, arities} -> count in arities end)
   end
 
-  defp made_function?(state, {:mfa, {:atom, module}, :made, count}),
+  defp unknown_function?(state, {:mfa, {:atom, module}, :unknown, count}),
     do: Enum.any?(exports(state, module), &match?({_name, ^count}, &1))
 
-  defp made_function?(_state, _capability), do: false
+  defp unknown_function?(_state, _capability), do: false
 
   # Most data that looks like a function given by name is something else.
   defp function?(state, {:mfa, {:atom, module}, {:atom, _}, _} = named),
@@ -1598,9 +1604,7 @@ defmodule Ineffective.Call do
         do: Value.opaque(capabilities),
         else: Value.opaque([:dynamic])
 
-    value =
-      if name in @make_atom, do: Value.made_atom(), else: Spec.result(state.beam, id, unknown)
-
+    value = Spec.result(state.beam, id, unknown)
     runs = Native.runs(id)
     {effects, _, state} = runs(state, runs, args)
 

@@ -120,6 +120,9 @@ defmodule Ineffective.NamedTest do
              """)
 
       assert :unavailable in infer("def run, do: Repo.tx({Missing, :pay, []})")
+      assert :unavailable in infer("def run, do: Repo.tx({Missing, :pay, [1]})")
+      assert :unavailable in infer("def run, do: Repo.tx([Missing, :pay, []])")
+      assert :unavailable in infer("def run, do: Repo.tx({Missing, :pay, Map.keys(%{a: 1})})")
     end
 
     test "are not confused with other data" do
@@ -163,54 +166,46 @@ defmodule Ineffective.NamedTest do
     refute :pay in infer("def run, do: spawn(Provider, :free, [&Provider.pay/0, 1])")
   end
 
-  test "are plain data in a message if they are not known" do
-    refute :dynamic in infer("def run, do: send(self(), {Process.get(:m), :pay, []})")
-    # The name of a table looks like one of a module.
-    labels = infer("def run, do: :ets.insert(:table, {MyApp.Table, :pay, [1]})")
-    refute :unavailable in labels
-  end
-
-  test "are unknown functions in a message if their module or name is made of text" do
-    assert :dynamic in infer(
-             "def run, do: send(self(), {Module.concat([Process.get(:x)]), :start_link, [1]})"
-           )
-
-    assert :dynamic in infer(
-             "def run, do: send(self(), {Worker, String.to_atom(Process.get(:x)), [1]})"
-           )
+  test "may be any function in a message if a part is not known" do
+    for data <- [
+          "{Process.get(:m), :pay, []}",
+          "{Process.get(:m), :start_link, [1]}",
+          "{Worker, Process.get(:f), [1]}",
+          "{Module.concat([Process.get(:m)]), :start_link, [1]}",
+          "{:id, {String.to_atom(Process.get(:m)), :start_link, [1]}}"
+        ] do
+      assert :dynamic in infer("def run, do: send(self(), #{data})"), data
+    end
 
     steps = "def step(m, f), do: :ets.insert(:table, {:key, {m, f, [1]}})"
-
-    assert :dynamic in infer(
-             "def run, do: step(String.to_atom(Process.get(:x)), :start_link)\n#{steps}"
-           )
-
-    assert :dynamic in infer(
-             "def run, do: step(Worker, String.to_existing_atom(Process.get(:x)))\n#{steps}"
-           )
+    assert :dynamic in infer("def run, do: step(Process.get(:m), :start_link)\n#{steps}")
+    assert :dynamic in infer("def run, do: step(Worker, Process.get(:f))\n#{steps}")
 
     assert :dynamic in infer("""
            def run do
-             module = Module.concat([Process.get(:x)])
+             module = Process.get(:m)
              spawn(fn -> send(:peer, {module, :start_link, [1]}) end)
            end
            """)
   end
 
-  test "are plain data in a message if no function fits, or if there are no arguments" do
+  test "are plain data in a message if no function fits, or if they are too vague" do
     for data <- [
-          "{String.to_atom(Process.get(:x)), :no_such_function, [1]}",
-          "{String.to_atom(Process.get(:x)), :start_link, [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
-          "{Worker, String.to_atom(Process.get(:x)), [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
-          "{:ok, String.to_atom(Process.get(:x)), [1]}",
-          "{String.to_atom(Process.get(:x)), String.to_atom(Process.get(:x)), [1]}",
-          # As in syntax trees.
-          "{String.to_atom(Process.get(:x)), :start_link, []}",
-          "{Worker, String.to_atom(Process.get(:x)), []}",
-          "{node(), :start_link, [1]}"
+          "{Process.get(:m), :no_such_function, [1]}",
+          "{Process.get(:m), :start_link, [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
+          "{Worker, Process.get(:f), [1, 2, 3, 4, 5, 6, 7, 8, 9]}",
+          "{Process.get(:m), Process.get(:f), [1]}",
+          # These are mostly something else, such as syntax trees.
+          "[Process.get(:m), :pay, []]",
+          "{Process.get(:m), :start_link, Process.get(:args)}",
+          "{Process.get(:m), :start_link, Map.keys(Process.get(:args))}"
         ] do
       refute :dynamic in infer("def run, do: send(self(), #{data})"), data
     end
+
+    # The name of a table looks like one of a module.
+    labels = infer("def run, do: :ets.insert(:table, {MyApp.Table, :pay, [1]})")
+    refute :unavailable in labels
   end
 
   test "results of a given module are those of the function with as many parameters" do

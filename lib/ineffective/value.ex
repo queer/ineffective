@@ -12,7 +12,6 @@ defmodule Ineffective.Value do
 
       {:atom, atom}            => []                     or `[value]`, see `mark_modules/2`
       {:kind, kind}            => []                     any value of a primitive kind
-      {:kind, :atom}           => [none]                 an atom which was made here, see `made_atom/0`
       {:kind, :data}           => []                     anything without functions, see
                                                          `Ineffective.Call`
       {:tuple, size, tag}      => [value]                the tag is `{:atom, atom}` or `:none`
@@ -68,10 +67,10 @@ defmodule Ineffective.Value do
 
   A function is often given as `{module, name, args}`, such as in the specification of a child of a
   supervisor. So wherever these three are next to each other in a tuple or list, they are a
-  capability. The first two are `{:atom, atom}`, `{:param, 0}` for anything in that parameter,
-  `:made` for an unknown atom that was made of text, or `:unknown`. The number of arguments is `:any`
-  if they may not even be a list, and `:separate` if the module and the name are not next to each
-  other. More arguments may be added by whoever calls it.
+  capability. The first two are `{:atom, atom}`, `{:param, 0}` for anything in that parameter, or
+  `:unknown`. More arguments may be added by whoever calls it. Their number is `:list` if it is not
+  known, or if an empty list is found in another list. It is `:any` if they may not even be a list,
+  and `:separate` if the module and the name are not next to each other.
 
   A module next to a name is one as well if both are known, here or by a caller. So are two fields of
   a map or keywords.
@@ -101,8 +100,8 @@ defmodule Ineffective.Value do
           | :results
           | {:mfa, mfa_part, mfa_part, count}
           | :named
-  @type count :: non_neg_integer | :any | :separate
-  @type mfa_part :: {:atom, atom} | {:param, non_neg_integer} | :made | :unknown
+  @type count :: non_neg_integer | :list | :any | :separate
+  @type mfa_part :: {:atom, atom} | {:param, non_neg_integer} | :unknown
 
   # Limits for `normalize/1`. They bound the domain, and with it inference time. Raising them
   # improves precision; no value affects soundness.
@@ -127,14 +126,6 @@ defmodule Ineffective.Value do
   def atom(atom) when is_atom(atom), do: %{{:atom, atom} => []}
   def boolean, do: %{{:atom, true} => [], {:atom, false} => []}
   def kind(kind), do: %{{:kind, kind} => []}
-
-  @doc """
-  An atom which is made of text.
-
-  Next to the name of a function and its arguments, it is the name of a module. Other unknown atoms
-  are mostly something else, such as the name of a node or a process.
-  """
-  def made_atom, do: %{{:kind, :atom} => [none()]}
 
   def tuple(elements) do
     tag =
@@ -260,10 +251,7 @@ defmodule Ineffective.Value do
   end
 
   defp join_payload(:opaque, left, right), do: unite(left, right)
-
-  defp join_payload({kind, _}, left, right) when kind in [:atom, :kind],
-    do: if(left == [], do: right, else: left)
-
+  defp join_payload({:atom, _}, left, right), do: if(left == [], do: right, else: left)
   defp join_payload(_key, left, right), do: zip_join(left, right)
 
   # The type of a struct decides which code is called, so its absence must be remembered.
@@ -569,7 +557,7 @@ defmodule Ineffective.Value do
       {:list, {:items, items}} ->
         items
         |> union(binders)
-        |> unite(given_by_name(items))
+        |> unite(given_by_name(items, :list))
         |> unite(given_next_to(items))
         |> unite(given_as_keywords(items))
 
@@ -595,7 +583,7 @@ defmodule Ineffective.Value do
       {{:atom, name}, marks} ->
         if alias?(name), do: MapSet.new([{:module, name}]), else: union(marks, binders)
 
-      {{:kind, :atom}, _made} ->
+      {{:kind, :atom}, []} ->
         MapSet.new([:atom])
 
       {:opaque, capabilities} ->
@@ -664,13 +652,20 @@ defmodule Ineffective.Value do
     end
   end
 
-  @doc "The functions given as a module, a name and arguments which are next to each other."
-  @spec given_by_name([t]) :: MapSet.t(capability)
-  def given_by_name([module, name, args | _] = values) do
-    unite(by_name(module, name, count(args)), given_by_name(skip_same(values)))
+  @doc """
+  The functions given as a module, a name and arguments which are next to each other.
+
+  An empty list has `empty` arguments.
+  """
+  @spec given_by_name([t], 0 | :list) :: MapSet.t(capability)
+  def given_by_name(values, empty \\ 0)
+
+  def given_by_name([module, name, args | _] = values, empty) do
+    count = with 0 <- count(args), do: empty
+    unite(by_name(module, name, count), given_by_name(skip_same(values), empty))
   end
 
-  def given_by_name(_values), do: MapSet.new()
+  def given_by_name(_values, _empty), do: MapSet.new()
 
   # Once their structure is lost, all fields of a large record have the same value.
   defp skip_same([same, same, same | [same | _] = values]), do: skip_same([same, same | values])
@@ -822,33 +817,28 @@ defmodule Ineffective.Value do
     end
   end
 
-  # Whether there is such a function decides if it is taken for one. Without arguments it is only one
-  # where it is meant to be called, since syntax trees are full of names next to empty lists.
-  defp combine(:made, {:atom, _} = name, count) when count in 1..@max_items//1,
-    do: [{:mfa, :made, name, count} | unknown_name(count)]
-
-  defp combine({:atom, _} = module, :made, count) when count in 1..@max_items//1,
-    do: [{:mfa, module, :made, count} | unknown_name(count)]
-
-  defp combine(:made, {:param, _} = name, count) when count in 1..@max_items//1,
-    do: [{:mfa, :made, name, count}]
-
-  defp combine({:param, _} = module, :made, count) when count in 1..@max_items//1,
-    do: [{:mfa, module, :made, count}]
-
-  defp combine(module, name, count) when :made in [module, name] do
-    [module, name] = for part <- [module, name], do: if(part == :made, do: :unknown, else: part)
-    combine(module, name, count)
-  end
-
   # If too little is known, this could be any data.
   defp combine(:unknown, :unknown, _count), do: []
+
+  # Whether there is such a function decides if it is taken for one. Syntax trees and match
+  # specifications are full of names next to other lists, so these have to be given to a function
+  # with assumed effects.
+  defp combine(module, name, count)
+       when is_integer(count) and
+              ((module == :unknown and elem(name, 0) == :atom) or
+                 (name == :unknown and elem(module, 0) == :atom)),
+       do: [{:mfa, module, name, count} | unknown_name(count)]
+
   defp combine(:unknown, {:atom, _}, count), do: unknown_name(count)
   defp combine({:atom, _}, :unknown, count), do: unknown_name(count)
 
   defp combine(module, name, count)
        when count in [:any, :separate] and :unknown in [module, name],
        do: []
+
+  # That there are no arguments makes no difference to known functions. Others may be anywhere in a
+  # parameter, which is too little to take an empty list for arguments.
+  defp combine(module, name, 0), do: [{:mfa, module, name, :list}]
 
   defp combine(module, name, count), do: [{:mfa, module, name, count}]
 
@@ -901,16 +891,16 @@ defmodule Ineffective.Value do
 
   defp name_part(alternative), do: unknown_part(alternative)
 
-  defp unknown_part({{:kind, :atom}, [_]}), do: [:made]
   # The path would be forgotten by widening, and there may be many.
   defp unknown_part({{:sym, {:param, index}, _path}, _}), do: [{:param, index}]
   defp unknown_part({{:sym, _, _}, _}), do: [:unknown]
   defp unknown_part({{:kind, kind}, _}) when kind in [:atom, :data], do: [:unknown]
   defp unknown_part(_alternative), do: []
 
-  # The least number of arguments in a list, `:any` if this may be one, or `nil` if it is none.
+  # The least number of arguments in a list, `:list` if nothing is known about it, `:any` if this may
+  # be one, or `nil` if it is none.
   defp count(%{list: {:items, items}}), do: min(length(items), @max_items)
-  defp count(%{list: _}), do: 0
+  defp count(%{list: _}), do: :list
 
   defp count(value) do
     list? =
@@ -1271,7 +1261,6 @@ defmodule Ineffective.Value do
   defp flat?(:list, _), do: false
   defp flat?(:map, {fields, other}), do: fields == %{} and other == %{}
   defp flat?(:opaque, _), do: true
-  defp flat?({:kind, _}, _), do: true
   defp flat?({:sym, {:result, _, _}, _}, _), do: false
   defp flat?(_key, payload), do: payload == []
 
