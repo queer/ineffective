@@ -810,6 +810,25 @@ defmodule IneffectiveTest do
       assert effects(code, "", {:run, 1}) == [:raise]
     end
 
+    test "raised instead of a caught one may have any type if it is unknown" do
+      code = """
+      def run(x) do
+        try do
+          :erlang.error(%KeyError{key: x})
+        catch
+          :error, e ->
+            :erlang.raise(:error, if(x, do: e, else: elem(Process.get(:a), 0)), __STACKTRACE__)
+        end
+      rescue
+        KeyError -> :ok
+      end
+      """
+
+      assert effects(code, "", {:run, 1}) == [:raise, :state]
+      same = String.replace(code, "elem(Process.get(:a), 0)", "e")
+      assert effects(same, "", {:run, 1}) == []
+    end
+
     test "of a partly unknown class could be any" do
       code = "def run(x), do: :erlang.raise(if(x == 1, do: :error, else: x), 1, [])"
       assert effects(code, "", {:run, 1}) == [:exit, :raise, :throw]

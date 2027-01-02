@@ -123,9 +123,14 @@ defmodule Ineffective.Primitive do
         classes |> Enum.flat_map(&exception(&1, reason)) |> Enum.uniq()
 
       names ->
-        # A caught exception is also `:opaque`, but anything else was not caught here.
+        # A caught exception is also `:opaque` unless its type is known, but anything else was not
+        # caught here.
+        typed? = Enum.any?(names, &match?({:typed, _}, &1))
+
         others =
-          Map.reject(reason, fn {key, _} -> key == :opaque or match?({:caught, _, _}, key) end)
+          Map.reject(reason, fn {key, _} ->
+            (key == :opaque and not typed?) or match?({:caught, _, _}, key)
+          end)
 
         Enum.map(names, &{:rethrow, &1}) ++ Enum.flat_map(classes, &exception(&1, others))
     end

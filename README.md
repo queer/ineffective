@@ -230,8 +230,6 @@ A result is wrong if one of these does not hold:
 - A map with a key `__struct__` is a struct.
 - `x.y` reads a field unless `x` is known to be a module. Calling a function like this, without
   parentheses, is deprecated.
-- A handler does not pass `:erlang.raise/3` either what it caught or some unknown exception. The type
-  of the latter is missed, which matters if an outer `rescue` selects by type.
 
 Messages, state and exceptions separate those who write from those who read:
 
@@ -246,7 +244,7 @@ Messages, state and exceptions separate those who write from those who read:
   and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
   is not known, it is missed when it is sent or stored, but `:dynamic` when it is given to a function
   with assumed effects. The same goes for `{module, name}`, and for a map or keywords with both, such as
-  `%{module: Mod, function: :fun}`, if they are known where this is created. Other ways are missed.
+  `%{module: Mod, function: :fun}`, if both are known there or by a caller. Other ways are missed.
 - If the structure of a value is too large to keep, all that is known is what can be reached through it.
   A function found there is called with unknown arguments. If it calls a module that is one of them,
   as in `fn module -> module.run() end`, this is `:dynamic` if more than a few could be meant.

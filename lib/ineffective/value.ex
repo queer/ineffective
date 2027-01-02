@@ -660,7 +660,8 @@ defmodule Ineffective.Value do
   defp skip_same([same, same, same | [same | _] = values]), do: skip_same([same, same | values])
   defp skip_same([_ | values]), do: values
 
-  # The function given as `{module, name}`. Most pairs are other data, so both have to be written out.
+  # The function given as `{module, name}`. Most pairs are other data, so both have to be known
+  # here or by a caller.
   defp given_as_pair([module, name]), do: combine_atoms(only_module(module), [name])
   defp given_as_pair(_elements), do: MapSet.new()
 
@@ -688,7 +689,7 @@ defmodule Ineffective.Value do
 
   defp combine_atoms(modules, names) do
     for name when map_size(name) == 1 <- names,
-        [{:atom, atom} = part] when atom not in [nil, true, false] <- [Map.keys(name)],
+        [part] when part != :unknown <- [name |> Map.to_list() |> hd() |> name_part()],
         module <- modules,
         module != part,
         into: MapSet.new(),
@@ -698,6 +699,7 @@ defmodule Ineffective.Value do
   defp only_module(value) when map_size(value) == 1 do
     case Map.to_list(value) do
       [{{:atom, _}, _} = alternative] -> module_part(alternative)
+      [{{:sym, {:param, _}, _}, _} = alternative] -> module_part(alternative)
       _ -> []
     end
   end

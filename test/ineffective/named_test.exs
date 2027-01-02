@@ -65,6 +65,14 @@ defmodule Ineffective.NamedTest do
       assert infer("def run, do: Repo.tx({:pay, Provider})") == [:net]
     end
 
+    test "may depend on a caller without arguments next to them" do
+      for named <- ["{m, f}", "%{module: m, function: f}", "[module: m, function: f]"] do
+        step = "def step(m, f), do: send(self(), #{named})"
+        assert :pay in infer("def run, do: step(Provider, :pay)\n#{step}"), named
+        refute :pay in infer("def run, do: step(Provider, :free)\n#{step}"), named
+      end
+    end
+
     test "may be called with more arguments, but not with less" do
       assert infer("def run, do: Repo.tx({Provider, :pay, [1]})") == [:net, :pay]
       assert infer("def run, do: Repo.tx({Provider, :pay, [1, 2, 3]})") == [:net]

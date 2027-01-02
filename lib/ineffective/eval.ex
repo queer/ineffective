@@ -190,12 +190,13 @@ defmodule Ineffective.Eval do
           class not in uncaught,
           do: label
 
-    {types, state} =
+    {types, unknown, state} =
       if :raise in caught,
-        do: {[], state},
+        do: {[], Effects.none(), state},
         else: caught_types(Effects.raised_types(tried), handler_names, handler, env, state)
 
     state = add(state, Effects.join(Effects.handle(tried, caught ++ types), handled))
+    state = add(state, unknown)
     {value, state} = eval(body, bind(env, names, value), state)
     {Value.join(value, handled_value), state}
   end
@@ -261,27 +262,36 @@ defmodule Ineffective.Eval do
     end
   end
 
-  # Other effects of the handler are not of interest, as they are found by `handle/6`.
+  # Most effects of the handler are not of interest, as they are found by `handle/6`. But only here, an
+  # unknown exception which may be raised instead can be told from the caught one.
   defp caught_types(types, names, handler, env, state) do
-    Enum.flat_map_reduce(types, state, fn {:raise, module} = type, state ->
-      fields = %{__struct__: Value.atom(module), __exception__: Value.atom(true)}
-      exception = Value.map(fields, Value.opaque([:dynamic]))
-      {_, _, rethrown?, state} = handle_one(:error, exception, names, handler, env, state)
-      {if(rethrown?, do: [], else: [type]), state}
-    end)
+    for {:raise, module} = type <- types, reduce: {[], Effects.none(), state} do
+      {caught, unknown, state} ->
+        fields = %{__struct__: Value.atom(module), __exception__: Value.atom(true)}
+        exception = Value.map(fields, Value.opaque([:dynamic]))
+
+        {_, effects, rethrown?, state} =
+          handle_one(:error, exception, names, handler, env, state, &{:typed, &1})
+
+        {if(rethrown?, do: caught, else: [type | caught]),
+         Effects.join(unknown, %{Effects.none() | labels: Map.take(effects.labels, [:raise])}),
+         state}
+    end
   end
 
   defp label(:error), do: :raise
   defp label(class), do: class
 
-  defp handle_one(class, reason, [class_name, reason_name | rest], handler, env, state) do
-    caught = %{{:caught, reason_name, class} => []}
+  defp handle_one(class, reason, names, handler, env, state, mark \\ & &1) do
+    [class_name, reason_name | rest] = names
+    caught_name = mark.(reason_name)
+    caught = %{{:caught, caught_name, class} => []}
     env = Map.put(env, class_name, Value.atom(class))
     env = Map.put(env, reason_name, Value.join(caught, reason))
     env = for name <- rest, into: env, do: {name, caught}
 
     {value, effects, state} = isolated(handler, env, state)
-    {rethrown?, effects} = Effects.pop_label(effects, {:rethrow, reason_name})
+    {rethrown?, effects} = Effects.pop_label(effects, {:rethrow, caught_name})
 
     {value, effects, rethrown?, state}
   end
