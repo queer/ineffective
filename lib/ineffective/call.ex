@@ -1513,23 +1513,34 @@ defmodule Ineffective.Call do
 
   # A function gets a summary of its own for arguments which decide what it does.
   defp variant(state, id, args, literals) do
+    {tested, compared} = deciding(state.beam, id)
+
     types =
-      for {index, tests} <- Beam.type_tests(state.beam, id),
-          Beam.size(state.beam, id) <= @max_typed_size,
+      for {index, tests} <- tested,
           type = args |> Enum.at(index) |> type(),
           # A clause for the same type says nothing about the others.
           Enum.any?(tests, &(&1 not in [:key, {:matched, type}])),
           do: {index, {:type, type}}
 
-    keys = for {index, tests} <- Beam.type_tests(state.beam, id), :key in tests, do: index
-
     atoms =
-      for index <- keys ++ Beam.function(state.beam, id).selectors.atoms,
+      for index <- compared,
           is_map_key(literals, index),
           into: types |> Enum.sort() |> Enum.take(@max_types) |> Map.new(),
           do: {index, {:atom, literals[index]}}
 
     if atoms == %{}, do: id, else: {:variant, id, atoms}
+  end
+
+  # The parameters whose type is tested, with the tests, and those which are compared with an atom or
+  # used as a key. This is needed for every call, and takes much less space than the function.
+  defp deciding(beam, id) do
+    Beam.memoize(beam, {:deciding, id}, fn ->
+      function = Beam.function(beam, id)
+      tests = Beam.type_tests(beam, id)
+      keys = for {index, tests} <- tests, :key in tests, do: index
+      small? = :erts_debug.flat_size(function.body) <= @max_typed_size
+      {if(small?, do: Map.to_list(tests), else: []), Enum.uniq(keys ++ function.selectors.atoms)}
+    end)
   end
 
   defp type(value) do
@@ -1849,17 +1860,23 @@ defmodule Ineffective.Call do
 
   defp substitute_alternative(:opaque, capabilities, [_ | _] = args, _recursive, state) do
     substitute_once(state, capabilities, fn state ->
-      {symbols, known} = Enum.split_with(MapSet.to_list(capabilities), &is_symbol/1)
-      {named, known} = Enum.split_with(known, &depends?/1)
+      # Most of them stay as they are.
+      replaced =
+        for capability <- MapSet.to_list(capabilities),
+            is_symbol(capability) or depends?(capability),
+            do: capability
+
+      {symbols, named} = Enum.split_with(replaced, &is_symbol/1)
       {named, state} = substitute_names(named, args, state)
+      known = Enum.reduce(replaced, capabilities, &MapSet.delete(&2, &1))
 
       {capabilities, state} =
-        Enum.reduce(symbols, {MapSet.new(known), state}, fn symbol, {result, state} ->
+        Enum.reduce(symbols, {MapSet.union(known, named), state}, fn symbol, {result, state} ->
           {capabilities, state} = substitute_capability(symbol, args, state)
           {MapSet.union(result, capabilities), state}
         end)
 
-      {Value.opaque(MapSet.union(capabilities, named)), state}
+      {Value.opaque(capabilities), state}
     end)
   end
 

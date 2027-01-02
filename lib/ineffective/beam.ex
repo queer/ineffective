@@ -7,19 +7,24 @@ defmodule Ineffective.Beam do
   """
 
   alias Ineffective.Core
+  alias Ineffective.Beam.Reader
 
   # `loaded` are the directories of modules which may be used when the code runs.
   @enforce_keys [:table, :index]
-  defstruct [:table, :index, loaded: :all]
+  defstruct [:table, :index, :reader, loaded: :all]
 
   @type t :: %__MODULE__{
           table: :ets.table(),
           index: %{module => charlist | binary},
+          reader: pid | nil,
           loaded: MapSet.t(charlist) | :all
         }
 
   # How many modules are read by a task.
   @read_at_once 20
+
+  # If no more modules than this are needed, reading ahead takes longer than it saves.
+  @few 20
 
   # The types a protocol can be implemented for which are not structs.
   @built_in_types [
@@ -64,7 +69,7 @@ defmodule Ineffective.Beam do
       end
 
     %__MODULE__{
-      # Several processes read modules, see `read_all/2`.
+      # Several processes read modules, see `read_all/2` and `read_ahead/1`.
       table: :ets.new(__MODULE__, [:public]),
       index: Map.merge(Map.new(files), Map.new(modules))
     }
@@ -119,8 +124,30 @@ defmodule Ineffective.Beam do
 
   defp directory(file), do: :filename.dirname(file)
 
-  @doc "Frees all memory."
-  def delete(beam), do: :ets.delete(beam.table)
+  @doc """
+  Starts to read modules in other processes before they are needed, see `Ineffective.Beam.Reader`.
+
+  What was read is only used once something is asked about a module, so results stay the same.
+  """
+  @spec read_ahead(t, non_neg_integer) :: t
+  def read_ahead(beam, few \\ @few) do
+    # The more of them there are, the slower everything else gets.
+    case div(System.schedulers_online(), 2) do
+      0 ->
+        beam
+
+      count ->
+        field_access(beam)
+        {:ok, reader} = Reader.start_link(&read(beam, &1), count, few)
+        %{beam | reader: reader}
+    end
+  end
+
+  @doc "Frees all memory, and stops to read."
+  def delete(beam) do
+    if beam.reader, do: Reader.stop(beam.reader)
+    :ets.delete(beam.table)
+  end
 
   @doc """
   The directories with all modules.
@@ -151,12 +178,20 @@ defmodule Ineffective.Beam do
 
   @doc "Whether a module exists and has debug info."
   def readable?(beam, module) do
-    memoize(beam, {:readable, module}, fn ->
-      exists?(beam, module) and read(beam, module, beam.index[module])
-    end)
+    memoize(beam, {:readable, module}, fn -> exists?(beam, module) and needed(beam, module) end)
   end
 
-  @doc "Reads many modules at once. Others are read one by one when something is asked about them."
+  defp needed(beam, module) do
+    {readable?, missing} =
+      if beam.reader,
+        do: Reader.fetch(beam.reader, module, &read(beam, &1)),
+        else: beam |> read(module) |> elem(0)
+
+    add_missing(beam, missing)
+    readable?
+  end
+
+  @doc "Reads many modules at once. Others are read when something is asked about them."
   @spec read_all(t, [module]) :: :ok
   def read_all(beam, modules) do
     # All of them need this.
@@ -211,15 +246,11 @@ defmodule Ineffective.Beam do
 
   defp answer(beam, {:exports, module}), do: exports(beam, module)
 
-  defp answer(beam, {:spec, {module, name, arity}}) do
-    for {:attribute, _, :spec, {{^name, ^arity}, specs}} <- forms(beam, module),
-        spec <- specs,
-        do: without_sites(spec)
-  end
+  defp answer(beam, {:spec, {module, _, _} = id}),
+    do: for(spec <- lookup(beam, module, {:spec, id}, []), do: without_sites(spec))
 
   defp answer(beam, {:types, module}) do
-    for {:attribute, _, kind, {name, type, params}}
-        when kind in [:type, :typep, :opaque, :nominal] <- forms(beam, module),
+    for {name, type, params} <- lookup(beam, module, {:types, module}, []),
         into: %{},
         do: {{name, length(params)}, without_sites(type)}
   end
@@ -273,16 +304,13 @@ defmodule Ineffective.Beam do
     end
   end
 
-  @doc "The size of a function's code in memory, in words."
-  def size(beam, id),
-    do: memoize(beam, {:size, id}, fn -> :erts_debug.flat_size(function(beam, id).body) end)
-
   @doc "Whether a function is defined."
   def function?(beam, {module, _, _} = id),
     do: readable?(beam, module) and :ets.member(beam.table, {:function, id})
 
   @doc "Whether a function is implemented in native code."
-  def native?(beam, id), do: match?(%{body: :native}, function(beam, id))
+  def native?(beam, id),
+    do: memoize(beam, {:native, id}, fn -> match?(%{body: :native}, function(beam, id)) end)
 
   @doc "The exported functions of a module."
   @spec exports(t, module) :: [{atom, arity}]
@@ -385,9 +413,6 @@ defmodule Ineffective.Beam do
   @spec declarations(t, module) :: [term]
   def declarations(beam, module), do: lookup(beam, module, {:declarations, module}, [])
 
-  @doc "The attributes of a module in the abstract format, such as types and specs."
-  def forms(beam, module), do: lookup(beam, module, {:forms, module}, [])
-
   @doc "Whether calling the function dispatches on the type of its first argument."
   def protocol_function?(beam, {module, name, arity}) do
     arity > 0 and name not in @protocol_meta and protocol?(beam, module)
@@ -457,49 +482,77 @@ defmodule Ineffective.Beam do
 
   defp field_access(beam), do: memoize(beam, :field_access, &Core.field_access/0)
 
-  defp read(beam, module, file) do
-    with {:ok, {_, chunks}} <- :beam_lib.chunks(file, [:debug_info, :exports, :attributes]),
+  # Returns whether a module is readable and which modules it mentions that do not exist, and those it
+  # calls. What is known about it must not be used before, as it is not known to be needed.
+  defp read(beam, module) do
+    missing = :ets.new(:missing, [:private])
+
+    try do
+      exists? = &(is_map_key(beam.index, &1) or not :ets.insert(missing, {&1}))
+
+      case read(beam, module, exists?) do
+        {:ok, called} -> {{true, for({name} <- :ets.tab2list(missing), do: name)}, called}
+        :error -> {{false, []}, []}
+      end
+    after
+      :ets.delete(missing)
+    end
+  end
+
+  defp read(beam, module, exists?) do
+    with {:ok, {_, chunks}} <-
+           :beam_lib.chunks(beam.index[module], [:debug_info, :exports, :attributes, :imports]),
          {:debug_info_v1, backend, data} when data != :none <- chunks[:debug_info],
          {:ok, core} <- backend.debug_info(:core_v1, module, with_relevant_options(data), []),
          {:ok, forms} <- backend.debug_info(:erlang_v1, module, data, []) do
-      attributes = for form when elem(form, 0) == :attribute <- forms, do: form
-
       functions =
-        for {id, function} <- Core.lower(core, &exists?(beam, &1), field_access(beam)),
+        for {id, function} <- Core.lower(core, exists?, field_access(beam)),
             do: {{:function, id}, function}
 
-      exports = for {name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}
       :ets.insert(beam.table, functions)
-      :ets.insert(beam.table, exports)
+      :ets.insert(beam.table, about(module, functions, chunks, forms))
+      called = for {called, _, _} <- chunks[:imports], is_map_key(beam.index, called), do: called
+      {:ok, Enum.uniq(called)}
+    else
+      _ -> :error
+    end
+  end
 
-      declarations = chunks[:attributes] |> Keyword.get_values(:ineffective) |> Enum.concat()
+  defp about(module, functions, chunks, forms) do
+    declarations = chunks[:attributes] |> Keyword.get_values(:ineffective) |> Enum.concat()
 
-      declared =
-        for {{name, arity}, effects, handled} when is_list(effects) and is_list(handled) <-
-              declarations,
-            reduce: %{} do
-          declared ->
-            Map.update(declared, {module, name, arity}, {effects, handled}, fn {before, others} ->
-              {before ++ effects, others ++ handled}
-            end)
-        end
+    declared =
+      for {{name, arity}, effects, handled} when is_list(effects) and is_list(handled) <-
+            declarations,
+          reduce: %{} do
+        declared ->
+          Map.update(declared, {module, name, arity}, {effects, handled}, fn {before, others} ->
+            {before ++ effects, others ++ handled}
+          end)
+      end
 
-      :ets.insert(beam.table, for({id, effects} <- declared, do: {{:declared, id}, effects}))
+    types =
+      for {:attribute, _, kind, type} when kind in [:type, :typep, :opaque, :nominal] <- forms,
+          do: type
 
-      :ets.insert(beam.table, [
+    Enum.concat([
+      for({name, arity} <- chunks[:exports], do: {{:export, {module, name, arity}}}),
+      for({id, effects} <- declared, do: {{:declared, id}, effects}),
+      for(
+        {:attribute, _, :spec, {{name, arity}, specs}} <- forms,
+        do: {{:spec, {module, name, arity}}, specs}
+      ),
+      for(
+        [_ | _] = protocol <- [chunks[:attributes][:__protocol__]],
+        do: {{:protocol, module}, protocol}
+      ),
+      [
         {{:exports, module}, chunks[:exports]},
         {{:functions, module}, for({{:function, id}, _} <- functions, do: id)},
-        {{:forms, module}, attributes},
+        {{:types, module}, types},
         {{:declarations, module}, declarations}
-      ])
-
-      with [_ | _] = protocol <- chunks[:attributes][:__protocol__],
-           do: :ets.insert(beam.table, {{:protocol, module}, protocol})
-
-      true
-    else
-      _ -> false
-    end
+      ]
+    ])
   end
 
   # With inlining, some calls would already be replaced by the body of the called function, and with

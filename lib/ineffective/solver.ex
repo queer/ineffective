@@ -259,7 +259,7 @@ defmodule Ineffective.Solver do
     function = Beam.function(state.beam, id)
 
     # Only a function to analyse is native, as others are called without a summary.
-    if Beam.native?(state.beam, id) do
+    if function.body == :native do
       args = for index <- 0..(arity - 1)//1, do: Value.param(index)
       {effects, value, state} = Call.invoke(state, id, args)
       {Call.locate(effects, function.site), value, state}

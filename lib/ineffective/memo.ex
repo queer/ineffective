@@ -9,8 +9,8 @@ defmodule Ineffective.Memo do
   There are two generations of outcomes. Once the recent one is full it replaces the old one, whose
   remaining outcomes are forgotten. Using an old outcome makes it a recent one.
 
-  It also keeps answers that never change, and sets which are computed from a summary. Those of many summaries are equal, which
-  is known without comparing them, as they are numbered.
+  It also keeps answers that never change, and sets which are computed from a summary. Those of many
+  summaries are equal, which is known without comparing them, as they are numbered.
   """
 
   @max_recent 4_000

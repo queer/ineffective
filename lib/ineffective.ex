@@ -102,7 +102,6 @@ defmodule Ineffective do
     callbacks = Policy.with_callbacks(rules)
 
     with_beam(modules, options, callbacks, fn beam, assumed, declared ->
-      Beam.read_all(beam, modules)
       Enum.each(modules, &Declaration.validate!(beam, &1, known))
 
       functions =
@@ -227,6 +226,10 @@ defmodule Ineffective do
       if options[:applications],
         do: Beam.limit_to(beam, options[:applications], modules),
         else: beam
+
+    # Of the others, it is not known yet which ones are needed.
+    Beam.read_all(beam, modules)
+    beam = Beam.read_ahead(beam)
 
     try do
       fun.(beam, assumed, Declaration.parse!(beam, options, callbacks))
