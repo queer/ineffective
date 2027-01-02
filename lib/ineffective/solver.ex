@@ -21,6 +21,9 @@ defmodule Ineffective.Solver do
   # they then lose everything but their capabilities.
   @max_widened 32
 
+  # With more incomplete summaries than this, all of them proceed evenly, see `next/2`.
+  @max_eager 300
+
   # Besides functions, there are summaries for a function called with certain arguments, for one that
   # is called with nothing known about its arguments, for a function of any module or struct, and for
   # any function of a module.
@@ -121,13 +124,7 @@ defmodule Ineffective.Solver do
   defp complete(solver, position, lowest) when lowest < position, do: {solver, lowest}
 
   defp complete(solver, position, _lowest) do
-    solver.outdated
-    |> Enum.filter(&(solver.positions[&1] >= position))
-    # The most recent ones are likely used by the others. Those updated least often come first, so
-    # that all members of a group proceed evenly. Completing the most recent ones first would be
-    # faster for most groups, but hardly ends for those with thousands of functions.
-    |> Enum.min_by(&{solver.updates[&1], -solver.positions[&1]}, fn -> nil end)
-    |> case do
+    case next(solver, position) do
       nil ->
         {completed, open} = Enum.split_while(solver.open, &(solver.positions[&1] >= position))
         {%{solver | open: open, positions: Map.drop(solver.positions, completed)}, :none}
@@ -136,6 +133,18 @@ defmodule Ineffective.Solver do
         {solver, lowest} = evaluate(solver, key)
         complete(solver, position, lowest)
     end
+  end
+
+  # The outdated summary to compute next. The most recent ones are likely used by the others, so they
+  # come first until they lose their structure, and many of them are complete by then. Of the others,
+  # those updated least often come first. With many incomplete summaries this holds for all of them:
+  # completing the most recent ones first hardly ends for groups of thousands of functions.
+  defp next(solver, position) do
+    eager = if map_size(solver.positions) > @max_eager, do: 0, else: @max_updates + 1
+
+    solver.outdated
+    |> Enum.filter(&(solver.positions[&1] >= position))
+    |> Enum.min_by(&{max(solver.updates[&1], eager), -solver.positions[&1]}, fn -> nil end)
   end
 
   defp evaluate(solver, key) do
