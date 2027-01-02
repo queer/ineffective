@@ -95,4 +95,27 @@ defmodule Ineffective.CheckTest do
     assert text =~ "Shop.Cart.price/1 calls Shop.Prices.fetch/1 (sample.ex:5)"
     assert text =~ "Shop.Prices.fetch/1 calls :erlang.display/1 (sample.ex:9)"
   end
+
+  test "explains calls to one of many functions" do
+    explain = fn code, effect ->
+      [{module, _} | _] = modules = compile("defmodule Shop.Any do\n#{code}\nend")
+      run = {module, :run, 1}
+      effects = Ineffective.infer([run], modules: modules)
+      Ineffective.Report.explain(run, effects[run].labels[effect])
+    end
+
+    other = "\nend\ndefmodule Shop.Other do\ndef go(x), do: :erlang.display(x)"
+
+    for arguments <- ["x", "[x]"] do
+      text =
+        explain.("def run(x), do: apply(Shop.Other, Process.get(:a), #{arguments})" <> other, :io)
+
+      assert text =~ "Shop.Any.run/1 calls any function of Shop.Other (sample.ex:2)"
+      assert text =~ "any function of Shop.Other calls Shop.Other.go/1"
+    end
+
+    text = explain.("def run(x), do: Process.get(:a).go(x)" <> other, :io)
+    assert text =~ "Shop.Any.run/1 calls go/1 of any module (sample.ex:2)"
+    assert text =~ "go/1 of any module calls Shop.Other.go/1"
+  end
 end

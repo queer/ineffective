@@ -97,6 +97,15 @@ defmodule IneffectiveTest do
                "- functions found in what is returned by something in argument 1\n"
     end
 
+    test "the signature tells how functions are found in results of others" do
+      id = {Sample, :run, 1}
+      modules = compile("defmodule Sample do\ndef run(f), do: f.(1).()\nend")
+      %{^id => effects} = Ineffective.infer([id], modules: modules)
+
+      assert Ineffective.Report.signature(id, effects) =~
+               "- calling the result of (calling argument 1)"
+    end
+
     test "functions are followed through data structures" do
       assert effects("def run, do: %{f: fn -> :erlang.display(1) end}.f.()") == [:io]
       assert effects("def run, do: hd([fn -> :erlang.display(1) end]).()") == [:io]

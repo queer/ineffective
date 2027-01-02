@@ -5,7 +5,13 @@ defmodule Ineffective.Report do
 
   alias Ineffective.{Effects, Value}
 
-  @doc "Formats a function."
+  @doc """
+  Formats a function, or what stands for several ones, see `t:Ineffective.Solver.key/0`.
+  """
+  def function({:any_function, module, _arity}), do: "any function of #{inspect(module)}"
+  def function({:any_module, name, arity}), do: "#{name}/#{arity} of any module"
+  def function({:any_struct, name, arity}), do: "#{name}/#{arity} for any struct"
+
   def function({module, {:fn, name, arity, _}, _}),
     do: "a function in " <> function({module, name, arity})
 
@@ -92,7 +98,7 @@ defmodule Ineffective.Report do
           "what is returned by something in argument #{index + 1}"
 
         {:result, op, head} ->
-          "the result of (" <> latent(op, head) <> ")"
+          "the result of (" <> Enum.map_join(Map.keys(head), " or ", &latent(op, &1)) <> ")"
       end
 
     List.foldr(path, root, fn
@@ -122,6 +128,7 @@ defmodule Ineffective.Report do
     Enum.join(lines, "\n")
   end
 
+  defp callable?({:any_function, _module, _arity}), do: true
   defp callable?({module, _name, arity}) when is_atom(module) and is_integer(arity), do: true
   defp callable?(_callee), do: false
 
