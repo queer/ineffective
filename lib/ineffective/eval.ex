@@ -183,7 +183,7 @@ defmodule Ineffective.Eval do
             do: {class, true}
 
     {handled_value, handled, uncaught, state} =
-      handle(Keyword.keys(classes), handler_names, handler, env, state)
+      handle(Keyword.keys(classes), tried.raised, handler_names, handler, env, state)
 
     caught =
       for {class, label} <- [error: :raise, throw: :throw, exit: :exit],
@@ -203,7 +203,8 @@ defmodule Ineffective.Eval do
   defp eval({:catch, expr}, env, state) do
     {value, effects, state} = isolated(expr, env, state)
     state = add(state, Effects.handle(effects, Effects.exceptions()))
-    {Value.join(value, Value.opaque([:dynamic])), state}
+    caught = [Value.opaque([:dynamic]) | Map.values(effects.raised)]
+    {Value.join([value | caught]), state}
   end
 
   # A variable has the value of a literal in a variant of a function made for this one.
@@ -244,28 +245,36 @@ defmodule Ineffective.Eval do
   # Handlers match on the class of an exception, and raise it again if no clause matches. They are
   # evaluated once per class to find out for which ones this can happen. If some errors are not
   # caught, `caught_types/5` does the same for every type of exception that is raised.
-  defp handle(classes, names, handler, env, state) do
+  #
+  # What is known about the reason is joined with what is not, as not everything that raises is.
+  defp handle(classes, raised, names, handler, env, state) do
     for class <- classes, reduce: {Value.none(), Effects.none(), [], state} do
       {value, effects, uncaught, state} ->
+        known = Map.get(raised, label(class), Value.none())
+        reason = Value.join(known, Value.opaque([:dynamic]))
+
         {more_value, more_effects, rethrown?, state} =
-          handle(class, Value.opaque([:dynamic]), names, handler, env, state)
+          handle_one(class, reason, names, handler, env, state)
 
         uncaught = if rethrown?, do: [class | uncaught], else: uncaught
         {Value.join(value, more_value), Effects.join(effects, more_effects), uncaught, state}
     end
   end
 
-  # Other effects of the handler are not of interest, as they are found by `handle/5`.
+  # Other effects of the handler are not of interest, as they are found by `handle/6`.
   defp caught_types(types, names, handler, env, state) do
     Enum.flat_map_reduce(types, state, fn {:raise, module} = type, state ->
       fields = %{__struct__: Value.atom(module), __exception__: Value.atom(true)}
       exception = Value.map(fields, Value.opaque([:dynamic]))
-      {_, _, rethrown?, state} = handle(:error, exception, names, handler, env, state)
+      {_, _, rethrown?, state} = handle_one(:error, exception, names, handler, env, state)
       {if(rethrown?, do: [], else: [type]), state}
     end)
   end
 
-  defp handle(class, reason, [class_name, reason_name | rest], handler, env, state) do
+  defp label(:error), do: :raise
+  defp label(class), do: class
+
+  defp handle_one(class, reason, [class_name, reason_name | rest], handler, env, state) do
     caught = %{{:caught, reason_name, class} => []}
     env = Map.put(env, class_name, Value.atom(class))
     env = Map.put(env, reason_name, Value.join(caught, reason))
@@ -289,8 +298,11 @@ defmodule Ineffective.Eval do
     {Value.none(), add_labels(state, site, labels, :reraise)}
   end
 
-  defp primop(state, site, :raw_raise, [class, reason, _stacktrace]),
-    do: {Value.none(), add_labels(state, site, Primitive.raised(class, reason), :reraise)}
+  defp primop(state, site, :raw_raise, [class, reason, _stacktrace]) do
+    labels = Primitive.raised(class, reason)
+    state = add(state, Primitive.reasons(labels, reason))
+    {Value.none(), add_labels(state, site, labels, :reraise)}
+  end
 
   # A stacktrace mentions modules and functions, but only to describe what was called.
   defp primop(state, _site, :build_stacktrace, _args), do: {Value.kind(:data), state}

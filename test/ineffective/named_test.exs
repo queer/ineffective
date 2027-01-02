@@ -50,6 +50,21 @@ defmodule Ineffective.NamedTest do
       assert infer("def run, do: Repo.tx(#{nested})") == [:net, :pay]
     end
 
+    test "count as called without arguments next to them" do
+      for named <- [
+            "{Provider, :pay}",
+            "%{module: Provider, function: :pay}",
+            "[module: Provider, function: :pay, args: []]"
+          ] do
+        assert infer("def run, do: Repo.tx(#{named})") == [:net, :pay], named
+        assert :pay in infer("def run, do: send(self(), #{named})"), named
+      end
+
+      assert infer("def run, do: Repo.tx({Provider, :free})") == [:net]
+      assert infer("def run, do: Repo.tx({Provider, :other})") == [:net]
+      assert infer("def run, do: Repo.tx({:pay, Provider})") == [:net]
+    end
+
     test "may be called with more arguments, but not with less" do
       assert infer("def run, do: Repo.tx({Provider, :pay, [1]})") == [:net, :pay]
       assert infer("def run, do: Repo.tx({Provider, :pay, [1, 2, 3]})") == [:net]

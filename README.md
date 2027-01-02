@@ -238,18 +238,18 @@ Messages, state and exceptions separate those who write from those who read:
 - Sending or storing a function has the effects of that function, as somebody may call it. Calling a
   function found that way is only a `:hook`.
 - The same holds for exceptions. Throwing a function, or exiting with one, has its effects. So does
-  raising one, unless it comes from a parameter. Calling what was caught is only a `:hook`.
+  raising one, unless it comes from a parameter. Calling what was caught has its effects if the
+  exception is raised in the same `try`, and is a `:hook` in any case.
 - What a process does in response to a message is not attributed to the sender. `GenServer.call/2`
   only has the effects of talking to a process, such as `:message`.
 - A function can also be given as `{module, name, args}`, or as three values in a row, like supervisors
   and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
   is not known, it is missed when it is sent or stored, but `:dynamic` when it is given to a function
-  with assumed effects. Other ways to name one are missed, such as `{module, name}` or a map.
+  with assumed effects. The same goes for `{module, name}`, and for a map or keywords with both, such as
+  `%{module: Mod, function: :fun}`, if they are known where this is created. Other ways are missed.
 - If the structure of a value is too large to keep, all that is known is what can be reached through it.
   A function found there is called with unknown arguments. If it calls a module that is one of them,
   as in `fn module -> module.run() end`, this is `:dynamic` if more than a few could be meant.
-  One thing is missed: what such a module returns, if it is given by a parameter, called in more than
-  three ways, and its result is used outside of that function.
 - Whoever calls a function that was sent as `{module, name, args}` is `:dynamic`. This includes
   starting a supervisor, a task or an agent.
 - Data which looks like `{module, name, args}` counts as such a function by mistake. In data with

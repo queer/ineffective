@@ -348,6 +348,26 @@ defmodule Ineffective.CallbackTest do
       assert_called(effects(@lost <> code, @given))
     end
 
+    test "may return a function of a module it calls in many ways" do
+      code = """
+      def run, do: call(Many).()
+      def call(x), do: lost(fn m -> [m.a(), m.b(), m.c(), m.d(), m.fun()] |> List.last() end).(x)
+      """
+
+      many = """
+      defmodule Many do
+        def a, do: 1
+        def b, do: 1
+        def c, do: 1
+        def d, do: 1
+        def fun, do: fn -> File.rm("a") end
+      end
+      """
+
+      labels = effects(@lost <> code, many)
+      assert :fs in labels or :dynamic in labels
+    end
+
     test "only calls what it names" do
       code = "def run, do: lost(fn m -> m.pure() end).(Target)"
       assert effects(@lost <> code, @given) == []
@@ -385,6 +405,45 @@ defmodule Ineffective.CallbackTest do
                  @given <> "defmodule Failure, do: defexception([:x, message: \"\"])"
                )
       end
+    end
+
+    for {name, body} <- [
+          {"thrown", "throw(%Shown{})"},
+          {"found by its caller", "pass(%Shown{})"},
+          {"thrown by a callback", "Enum.each([1], fn _ -> throw(%Shown{}) end)"},
+          {"raised", "raise(Failure, x: %Shown{})"},
+          {"given to exit", "exit(%Shown{})"}
+        ] do
+      test "has the effects of its protocols where it is caught if it is #{name}" do
+        code = """
+        def run do
+          #{unquote(body)}
+        catch
+          _, %{x: x} -> to_string(x)
+          _, x -> to_string(x)
+        end
+
+        def pass(x), do: throw(x)
+        """
+
+        others = """
+        defmodule Failure, do: defexception([:x, message: ""])
+        defmodule Shown, do: defstruct([:a])
+        defimpl String.Chars, for: Shown do
+          def to_string(_), do: File.rm!("a")
+        end
+        """
+
+        assert :fs in effects(code, others)
+      end
+    end
+
+    test "is called by what it is given to where it is caught" do
+      code = """
+      def run, do: (try do throw(Target) catch x -> lost(fn m -> m.run() end).(x) end)
+      """
+
+      assert :fs in effects(@lost <> code, @given)
     end
 
     test "has no effects if it is only a name" do

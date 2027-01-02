@@ -395,6 +395,32 @@ defmodule Ineffective.Call do
     {effects, state}
   end
 
+  @doc """
+  What is known by whoever catches an exception. Only reasons with something to call are of interest,
+  and keeping their structure would take much longer.
+  """
+  @spec raised([Effects.label()], Value.t()) :: Effects.t()
+  def raised(labels, reason) do
+    reason = Map.reject(reason, fn {key, _} -> match?({:caught, _, _}, key) end)
+
+    if something_to_call?(reason),
+      do: Effects.raised(labels, Value.widen(reason)),
+      else: Effects.none()
+  end
+
+  # Atoms stand for what is not known. With more capabilities than there are of these, others are left.
+  defp something_to_call?(%{opaque: capabilities} = reason) when map_size(reason) == 1,
+    do: MapSet.size(capabilities) > 10 or Enum.any?(capabilities, &is_tuple/1)
+
+  defp something_to_call?(reason),
+    do: reason |> without_type() |> Value.capabilities() |> Enum.any?(&is_tuple/1)
+
+  # The type of an exception is a module, but seldom used as such.
+  defp without_type(%{map: {%{__exception__: _} = fields, other}} = reason),
+    do: %{reason | map: {Map.delete(fields, :__struct__), other}}
+
+  defp without_type(reason), do: reason
+
   # Calls a function which was found in a message, in ETS or the like. What it does is an effect of the
   # code that sent or stored it, see `native/3`.
   defp provided(state),
@@ -980,7 +1006,7 @@ defmodule Ineffective.Call do
 
     effects =
       for {_, effects} <- closure.called, reduce: closure.effects do
-        all -> Effects.join(all, %{effects | latent: %{}})
+        all -> Effects.join(all, %{effects | latent: %{}, raised: %{}})
       end
 
     {effects, state} =
@@ -1005,6 +1031,12 @@ defmodule Ineffective.Call do
     # Which function calls which one is not known, so they are all called like one of them is.
     marks = closure.called |> Map.values() |> Enum.flat_map(&Effects.marks/1) |> Enum.uniq()
     value = closure |> available() |> MapSet.union(closure.returned) |> Value.opaque()
+
+    # They may raise whatever they have got.
+    raised =
+      for {_, effects} <- closure.called, {label, _} <- effects.raised, uniq: true, do: label
+
+    effects = Effects.join(effects, Effects.raised(raised, value))
     {Effects.mark(effects, marks), value, state}
   end
 
@@ -1142,10 +1174,9 @@ defmodule Ineffective.Call do
   # following all of their results takes too long.
   defp results(closure, symbols) do
     for {:calls, call} <- closure.calls,
-        MapSet.size(closure.calls) <= @max_given,
         {:param, index} <- symbols,
         into: MapSet.new(),
-        do: {:returned, index, call}
+        do: {:returned, index, if(MapSet.size(closure.calls) <= @max_given, do: call, else: :any)}
   end
 
   defp given_targets(state, {:remote, name, arity}, modules, _capabilities) do
@@ -1331,6 +1362,9 @@ defmodule Ineffective.Call do
         |> Value.opaque()
       end
 
+    # Whoever calls this adds everything it may have got, see `run_reach/2`.
+    raised = Map.new(effects.raised, fn {label, _reason} -> {label, Value.opaque()} end)
+
     latent =
       for {{op, head, handled} = key, {args, origin}} <- effects.latent, into: %{} do
         if use_of_available(op) == :other,
@@ -1344,7 +1378,7 @@ defmodule Ineffective.Call do
       end)
 
     passed_on = if results?, do: Value.join(passed_on, Value.opaque([:results])), else: passed_on
-    effects = Effects.join(%{effects | latent: latent}, unknown_names(effects))
+    effects = Effects.join(%{effects | latent: latent, raised: raised}, unknown_names(effects))
     {effects, Value.tuple([returned, passed_on]), state}
   end
 
@@ -1472,7 +1506,7 @@ defmodule Ineffective.Call do
       {effects, _value, state} = state |> call.(params) |> declare(id)
       summary = %{effects: locate(%{effects | labels: %{}}, {nil, 0}), value: Value.none()}
       {of_arguments, _value, state} = instantiate(state, id, summary, args)
-      {Effects.join(%{effects | latent: %{}}, of_arguments), value, state}
+      {Effects.join(%{effects | latent: %{}, raised: %{}}, of_arguments), value, state}
     else
       declare({effects, value, state}, id)
     end
@@ -1569,7 +1603,7 @@ defmodule Ineffective.Call do
   If a function has the effect `:dynamic`, all it is given counts as called.
   """
   @spec limit_latent(t, Effects.t(), crowded) :: {Effects.t(), t}
-  def limit_latent(state, %{labels: labels, latent: latent}, _crowded)
+  def limit_latent(state, %{labels: labels, latent: latent} = effects, _crowded)
       when is_map_key(labels, :dynamic) do
     # Unknown code may call whatever it can reach, so there is no point in being more specific.
     values = Enum.flat_map(latent, fn {{_, head, _}, {args, _}} -> [head | args] end)
@@ -1585,7 +1619,7 @@ defmodule Ineffective.Call do
     {reached, _value, state} = reach(state, available, MapSet.new())
     {more, _value, state} = reach_known(state, named)
     reached = Effects.join(reached, more)
-    {Effects.join(%{Effects.none() | labels: labels}, within(reached, latent)), state}
+    {Effects.join(%{effects | latent: %{}}, within(reached, latent)), state}
   end
 
   def limit_latent(state, effects, crowded) do
@@ -1627,7 +1661,7 @@ defmodule Ineffective.Call do
   # Replaces the parameters in a summary by the arguments, and runs what was latent.
   defp instantiate(outer, id, summary, args) do
     state = forget(outer)
-    labels = Effects.for_callers(%{summary.effects | latent: %{}})
+    labels = Effects.for_callers(%{summary.effects | latent: %{}, raised: %{}})
 
     if state.depth >= @max_depth and summary.effects.latent != %{} do
       callable = MapSet.new([{:fun, id}])
@@ -1643,6 +1677,13 @@ defmodule Ineffective.Call do
         |> Enum.reduce({labels, state}, fn {_, latent}, {effects, state} ->
           {more, state} = instantiate_latent(state, latent, args)
           {Effects.join(effects, more), state}
+        end)
+
+      {effects, state} =
+        Enum.reduce(summary.effects.raised, {effects, state}, fn {label, reason},
+                                                                 {effects, state} ->
+          {reason, state} = substitute(reason, args, %{}, state)
+          {Effects.join(effects, raised([label], reason)), state}
         end)
 
       {effects, state} = limit_latent(state, effects, crowded(effects))

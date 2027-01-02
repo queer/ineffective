@@ -92,7 +92,19 @@ defmodule Ineffective.Primitive do
   defp failure(state, id, labels, reason) do
     error? = labels not in [[:throw], [:exit]]
     {reached, state} = Call.raise_with(state, reason, error?)
-    {labels |> Call.labels(id) |> Effects.join(reached), Value.none(), state}
+
+    effects =
+      labels |> Call.labels(id) |> Effects.join(reached) |> Effects.join(reasons(labels, reason))
+
+    {effects, Value.none(), state}
+  end
+
+  @doc "What is raised, given the labels of `raised/2`."
+  def reasons(labels, reason) do
+    labels
+    |> Enum.map(&with({:raise, _type} <- &1, do: :raise))
+    |> Enum.filter(&(&1 in Effects.exceptions()))
+    |> Call.raised(reason)
   end
 
   @doc """

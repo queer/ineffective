@@ -546,10 +546,16 @@ defmodule Ineffective.Value do
   defp alternative_capabilities({key, payload}, binders) do
     case {key, payload} do
       {{:tuple, _, _}, elements} ->
-        elements |> union(binders) |> unite(given_by_name(elements))
+        elements
+        |> union(binders)
+        |> unite(given_by_name(elements))
+        |> unite(given_as_pair(elements))
 
       {:list, {:items, items}} ->
-        items |> union(binders) |> unite(given_by_name(items))
+        items
+        |> union(binders)
+        |> unite(given_by_name(items))
+        |> unite(given_as_keywords(items))
 
       {:list, {:many, element, improper}} ->
         union([element, improper], binders)
@@ -558,7 +564,11 @@ defmodule Ineffective.Value do
         types = fields |> Map.get(:__struct__, none()) |> Map.delete({:atom, nil})
         structs = for {:atom, name} <- Map.keys(types), into: MapSet.new(), do: {:struct, name}
         keys = for name <- Map.keys(fields), is_atom(name), alias?(name), do: atom(name)
-        [other | keys ++ Map.values(fields)] |> union(binders) |> MapSet.union(structs)
+
+        [other | keys ++ Map.values(fields)]
+        |> union(binders)
+        |> MapSet.union(structs)
+        |> unite(given_as_map(fields))
 
       {{:fun, id} = key, captured} ->
         captured
@@ -649,6 +659,50 @@ defmodule Ineffective.Value do
   # Once their structure is lost, all fields of a large record have the same value.
   defp skip_same([same, same, same | [same | _] = values]), do: skip_same([same, same | values])
   defp skip_same([_ | values]), do: values
+
+  # The function given as `{module, name}`. Most pairs are other data, so both have to be written out.
+  defp given_as_pair([module, name]), do: combine_atoms(only_module(module), [name])
+  defp given_as_pair(_elements), do: MapSet.new()
+
+  # The same as a map, such as `%{module: module, function: name}`, or as keywords. Structs have a
+  # meaning of their own.
+  defp given_as_map(fields) when is_map_key(fields, :__struct__) or map_size(fields) < 2,
+    do: MapSet.new()
+
+  defp given_as_map(fields),
+    do: fields |> Enum.flat_map(&only_module(elem(&1, 1))) |> combine_atoms(Map.values(fields))
+
+  defp given_as_keywords([_, _ | _] = items) do
+    values =
+      for item when map_size(item) == 1 <- items,
+          [{{:tuple, 2, {:atom, _}}, [_key, value]}] <- [Map.to_list(item)],
+          do: value
+
+    values |> Enum.flat_map(&only_module/1) |> combine_atoms(values)
+  end
+
+  defp given_as_keywords(_items), do: MapSet.new()
+
+  # This is asked for all pairs and maps, and few of them have a module.
+  defp combine_atoms([], _names), do: MapSet.new()
+
+  defp combine_atoms(modules, names) do
+    for name when map_size(name) == 1 <- names,
+        [{:atom, atom} = part] when atom not in [nil, true, false] <- [Map.keys(name)],
+        module <- modules,
+        module != part,
+        into: MapSet.new(),
+        do: {:mfa, module, part, :any}
+  end
+
+  defp only_module(value) when map_size(value) == 1 do
+    case Map.to_list(value) do
+      [{{:atom, _}, _} = alternative] -> module_part(alternative)
+      _ -> []
+    end
+  end
+
+  defp only_module(_value), do: []
 
   @doc """
   The same if the module and the name may be anywhere, as among captured variables.

@@ -2,11 +2,13 @@ defmodule Ineffective.Effects do
   @moduledoc """
   Sets of effects, together with where each effect comes from.
 
-  There are two kinds:
+  There are two kinds, and what belongs to some of them:
 
     * *labels* such as `:io`, which name an effect. See `Ineffective.Native` for a list.
     * *latent* effects: the effects of a call that depends on a parameter. They make signatures
       polymorphic. `Enum.map/2` has the latent effect of calling its second argument.
+    * what is *raised*: for each kind of exception, what can be reached through the reasons. Whoever
+      catches one may call it. Reasons with nothing to call are left out.
 
   A latent effect has the key `{op, head, handled}`, where `op` is a kind of call (see
   `Ineffective.Call`), `head` is the symbolic value it depends on and `handled` are the effects
@@ -53,21 +55,27 @@ defmodule Ineffective.Effects do
   @type origin :: [{Ineffective.Core.site(), callee :: term}]
   @type t :: %{
           labels: %{(label | tuple) => origin},
-          latent: %{key => {[Value.t()], origin}}
+          latent: %{key => {[Value.t()], origin}},
+          raised: %{label => Value.t()}
         }
 
   @exceptions [:raise, :throw, :exit]
   @elsewhere {:elsewhere, :all}
 
-  def none, do: %{labels: %{}, latent: %{}}
+  @none %{labels: %{}, latent: %{}, raised: %{}}
+
+  def none, do: @none
 
   @doc "The labels of effects that unwind the stack."
   def exceptions, do: @exceptions
 
-  def label(label, origin), do: %{labels: %{label => origin}, latent: %{}}
+  def label(label, origin), do: %{@none | labels: %{label => origin}}
 
   def latent(op, head, args, origin),
-    do: %{labels: %{}, latent: %{{op, head, []} => {args, origin}}}
+    do: %{@none | latent: %{{op, head, []} => {args, origin}}}
+
+  @doc "The reason of exceptions, which have labels of their own."
+  def raised(labels, reason), do: %{@none | raised: Map.new(labels, &{&1, reason})}
 
   @doc "Joins two sets. Of two origins the shorter one is kept, or else the one with the first site."
   def join(left, right) do
@@ -76,9 +84,14 @@ defmodule Ineffective.Effects do
       latent:
         Map.merge(left.latent, right.latent, fn _key, {args1, a}, {args2, b} ->
           {Enum.zip_with(args1, args2, &Value.join/2), shorter(a, b)}
-        end)
+        end),
+      raised: join_raised(left.raised, right.raised)
     }
   end
+
+  defp join_raised(left, right) when left == right or right == %{}, do: left
+  defp join_raised(left, right) when left == %{}, do: right
+  defp join_raised(left, right), do: Map.merge(left, right, fn _, a, b -> Value.join(a, b) end)
 
   defp shorter(same, same), do: same
 
@@ -97,7 +110,7 @@ defmodule Ineffective.Effects do
 
   @doc "Whether two sets have the same effects, no matter where these come from."
   def equal?(left, right) do
-    Map.keys(left.labels) == Map.keys(right.labels) and
+    Map.keys(left.labels) == Map.keys(right.labels) and left.raised == right.raised and
       map_size(left.latent) == map_size(right.latent) and
       Enum.all?(left.latent, fn {key, {args, _}} ->
         match?(%{^key => {^args, _}}, right.latent)
@@ -112,13 +125,18 @@ defmodule Ineffective.Effects do
     outer = Enum.reject(handled, &match?({:raise, _}, &1))
 
     latent = handle_latent(effects, &around(&1, outer))
-    %{latent | labels: handle_labels(effects.labels, handled)}
+
+    %{
+      latent
+      | labels: handle_labels(effects.labels, handled),
+        raised: Map.drop(effects.raised, handled)
+    }
   end
 
   # Calls which only differed in what is handled become the same.
   defp handle_latent(effects, fun) do
     for {{op, head, handled}, payload} <- effects.latent, reduce: none() do
-      acc -> join(acc, %{labels: %{}, latent: %{{op, head, fun.(handled)} => payload}})
+      acc -> join(acc, %{@none | latent: %{{op, head, fun.(handled)} => payload}})
     end
   end
 
@@ -141,7 +159,7 @@ defmodule Ineffective.Effects do
     effects = handle(effects, everywhere)
 
     latent = handle_latent(effects, &Enum.sort(Enum.uniq(of_arguments ++ &1)))
-    %{latent | labels: handle_labels(effects.labels, in_process(handled))}
+    %{effects | labels: handle_labels(effects.labels, in_process(handled)), latent: latent.latent}
   end
 
   defp in_process(handled), do: Enum.filter(handled, &match?({:in_process, _}, &1))
@@ -266,7 +284,7 @@ defmodule Ineffective.Effects do
       on_parameters
       |> Enum.group_by(fn {{op, head, _}, _} -> {op, Value.merge_roots(head)} end)
       |> Enum.map(fn
-        {_, [{key, payload}]} -> %{labels: %{}, latent: %{key => payload}}
+        {_, [{key, payload}]} -> %{@none | latent: %{key => payload}}
         {{op, head}, group} -> merge_group(op, head, group)
       end)
 
@@ -277,7 +295,7 @@ defmodule Ineffective.Effects do
     key = {op, head, common_handled(group)}
 
     group
-    |> Enum.map(fn {_, payload} -> %{labels: %{}, latent: %{key => payload}} end)
+    |> Enum.map(fn {_, payload} -> %{@none | latent: %{key => payload}} end)
     |> Enum.reduce(&join(&2, &1))
   end
 
@@ -295,7 +313,7 @@ defmodule Ineffective.Effects do
     {rethrown, labels} = Map.split_with(effects.labels, &match?({{:rethrow, _}, _}, &1))
 
     Enum.reduce(rethrown, %{effects | labels: labels}, fn {_, origin}, effects ->
-      join(effects, %{labels: Map.new(@exceptions, &{&1, origin}), latent: %{}})
+      join(effects, %{@none | labels: Map.new(@exceptions, &{&1, origin})})
     end)
   end
 
@@ -308,8 +326,10 @@ defmodule Ineffective.Effects do
   @doc "Updates the origins of all effects."
   def map_origins(effects, fun) do
     %{
-      labels: Map.new(effects.labels, fn {label, origin} -> {label, fun.(origin)} end),
-      latent: Map.new(effects.latent, fn {key, {args, origin}} -> {key, {args, fun.(origin)}} end)
+      effects
+      | labels: Map.new(effects.labels, fn {label, origin} -> {label, fun.(origin)} end),
+        latent:
+          Map.new(effects.latent, fn {key, {args, origin}} -> {key, {args, fun.(origin)}} end)
     }
   end
 end
