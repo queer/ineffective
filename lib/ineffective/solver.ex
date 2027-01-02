@@ -194,7 +194,7 @@ defmodule Ineffective.Solver do
 
   defp add_dependencies(solver, key, depends) do
     dependents =
-      for dependency <- depends, reduce: solver.dependents do
+      for dependency <- MapSet.to_list(depends), reduce: solver.dependents do
         dependents ->
           Map.update(dependents, dependency, MapSet.new([key]), &MapSet.put(&1, key))
       end

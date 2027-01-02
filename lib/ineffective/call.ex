@@ -235,16 +235,18 @@ defmodule Ineffective.Call do
     end
   end
 
-  defp recall(%{memo: memo} = state, key) when is_map_key(memo, key) do
-    {outcome, entry} = Map.fetch!(memo, key)
-    {:ok, outcome, note(state, entry)}
-  end
+  # Keys are large, and looking one up takes long.
+  defp recall(%{memo: memo} = state, key) do
+    case memo do
+      %{^key => {outcome, entry}} ->
+        {:ok, outcome, note(state, entry)}
 
-  defp recall(state, key) do
-    with {:ok, outcome, depends, lasting} <- Memo.fetch(state.lasting, key) do
-      entry = %{depends: depends, reentered: MapSet.new(), limited?: false}
-      memo = Map.put(state.memo, key, {outcome, entry})
-      {:ok, outcome, note(%{state | lasting: lasting, memo: memo}, entry)}
+      %{} ->
+        with {:ok, outcome, depends, lasting} <- Memo.fetch(state.lasting, key) do
+          entry = %{depends: depends, reentered: MapSet.new(), limited?: false}
+          memo = Map.put(memo, key, {outcome, entry})
+          {:ok, outcome, note(%{state | lasting: lasting, memo: memo}, entry)}
+        end
     end
   end
 
@@ -556,7 +558,7 @@ defmodule Ineffective.Call do
     {capabilities, state} = with_results(state, capabilities)
 
     symbols =
-      for symbol when is_symbol(symbol) <- capabilities,
+      for symbol when is_symbol(symbol) <- MapSet.to_list(capabilities),
           do: symbol |> Value.symbol() |> Value.merge_symbols()
 
     modules = modules(state, op, capabilities, length(args))
@@ -581,7 +583,7 @@ defmodule Ineffective.Call do
   # Adds what is returned by the functions among these capabilities, if that belongs to them. It may be
   # a module or a struct. What functions in a parameter return is up to the caller.
   defp with_results(state, capabilities) do
-    if :results in capabilities and unknown_kind(capabilities) != :any_module do
+    if MapSet.member?(capabilities, :results) and unknown_kind(capabilities) != :any_module do
       {_effects, value, state} =
         reach(state, capabilities, capabilities, MapSet.new(), %{}, _results_only? = true)
 
@@ -596,7 +598,7 @@ defmodule Ineffective.Call do
 
   # The modules among these capabilities which can be used by an operation.
   defp modules(state, op, capabilities, arity) do
-    for {kind, module} when kind in [:module, :struct] <- capabilities,
+    for {kind, module} when kind in [:module, :struct] <- MapSet.to_list(capabilities),
         callable?(state, op, module, arity),
         uniq: true,
         do: module
@@ -605,8 +607,8 @@ defmodule Ineffective.Call do
   # Which other modules there may be.
   defp unknown_kind(capabilities) do
     cond do
-      :dynamic in capabilities or :atom in capabilities -> :any_module
-      :struct in capabilities -> :any_struct
+      MapSet.member?(capabilities, :dynamic) or MapSet.member?(capabilities, :atom) -> :any_module
+      MapSet.member?(capabilities, :struct) -> :any_struct
       true -> nil
     end
   end
@@ -863,7 +865,7 @@ defmodule Ineffective.Call do
   # functions are among the capabilities, so any other function is one of the latter.
   defp implementations(state, protocol, capabilities) do
     implementations = Beam.implementations(state.beam, protocol)
-    unknown? = :dynamic in capabilities or :struct in capabilities
+    unknown? = MapSet.member?(capabilities, :dynamic) or MapSet.member?(capabilities, :struct)
     any_struct? = unknown? and map_size(implementations) <= @max_modules
 
     relevant =
@@ -882,7 +884,9 @@ defmodule Ineffective.Call do
 
   # A module may have been used to create a struct.
   defp of_type?(type, capabilities, any_struct?),
-    do: any_struct? or {:struct, type} in capabilities or {:module, type} in capabilities
+    do:
+      any_struct? or MapSet.member?(capabilities, {:struct, type}) or
+        MapSet.member?(capabilities, {:module, type})
 
   ## Reachable functions
 
@@ -908,7 +912,7 @@ defmodule Ineffective.Call do
   # With `results_only?`, its effects do not matter. All functions are called, as any may return
   # something that one of them uses.
   defp reach(state, captured, callable, given, uses, results_only? \\ false) do
-    {calls, given} = MapSet.split_with(given, &match?({:calls, _}, &1))
+    {calls, given} = split_calls(given)
     key = {:reach, captured, callable, given, calls, Map.keys(uses), results_only?}
 
     remember(state, key, fn state ->
@@ -926,15 +930,19 @@ defmodule Ineffective.Call do
     end)
   end
 
+  # Most sets have none, and are left as they are.
+  defp split_calls(capabilities) do
+    calls = for {:calls, _} = call <- MapSet.to_list(capabilities), into: MapSet.new(), do: call
+    {calls, without(capabilities, MapSet.to_list(calls))}
+  end
+
   # Whatever is passed to a built-in function that may call it, or send it to a process that does. This
   # is mostly data, which would be `:dynamic` if anything unknown was taken for a function.
   defp reach_known(state, capabilities, op \\ :reach_known) do
-    {calls, capabilities} = MapSet.split_with(capabilities, &match?({:calls, _}, &1))
+    {calls, capabilities} = split_calls(capabilities)
 
     {symbols, known} =
-      capabilities
-      |> without(@anything)
-      |> Enum.split_with(&is_symbol/1)
+      capabilities |> without(@anything) |> MapSet.to_list() |> Enum.split_with(&is_symbol/1)
 
     # Whoever gets a function may also call what it returns.
     callable = [:known_results | known] |> MapSet.new() |> with_named(state)
@@ -961,7 +969,7 @@ defmodule Ineffective.Call do
 
   # Adds the functions which are given by name.
   defp with_named(capabilities, state) do
-    for {:mfa, _, _, count} = named when count != :separate <- capabilities,
+    for {:mfa, _, _, count} = named when count != :separate <- MapSet.to_list(capabilities),
         id <- functions(state, named),
         reduce: capabilities do
       acc -> MapSet.put(acc, {:fun, id})
@@ -1005,12 +1013,12 @@ defmodule Ineffective.Call do
     given = closure |> available() |> MapSet.union(closure.calls) |> Value.opaque()
 
     effects =
-      for {_, effects} <- closure.called, reduce: closure.effects do
-        all -> Effects.join(all, %{effects | latent: %{}, raised: %{}})
+      for {_, called} <- closure.called, reduce: closure.effects do
+        all -> Effects.join(all, called.effects)
       end
 
     {effects, state} =
-      Enum.reduce(closure.callable, {effects, state}, fn
+      Enum.reduce(MapSet.to_list(closure.callable), {effects, state}, fn
         symbol, {effects, state} when is_symbol(symbol) ->
           origin = [{@here, {:latent, :reach}}]
           latent = Effects.latent(:reach, Value.symbol(symbol), [given], origin)
@@ -1029,13 +1037,11 @@ defmodule Ineffective.Call do
       end)
 
     # Which function calls which one is not known, so they are all called like one of them is.
-    marks = closure.called |> Map.values() |> Enum.flat_map(&Effects.marks/1) |> Enum.uniq()
+    marks = for {_, called} <- closure.called, mark <- called.marks, uniq: true, do: mark
     value = closure |> available() |> MapSet.union(closure.returned) |> Value.opaque()
 
     # They may raise whatever they have got.
-    raised =
-      for {_, effects} <- closure.called, {label, _} <- effects.raised, uniq: true, do: label
-
+    raised = for {_, called} <- closure.called, label <- called.raised, uniq: true, do: label
     effects = Effects.join(effects, Effects.raised(raised, value))
     {Effects.mark(effects, marks), value, state}
   end
@@ -1044,7 +1050,9 @@ defmodule Ineffective.Call do
 
   # Collects the functions that are called, and everything they return or pass on.
   defp close_reach(state, previous) do
-    {closure, state} = call_all(state, previous, for({:fun, id} <- previous.callable, do: id))
+    {closure, state} =
+      call_all(state, previous, for({:fun, id} <- MapSet.to_list(previous.callable), do: id))
+
     uses = uses(closure)
 
     called =
@@ -1060,13 +1068,16 @@ defmodule Ineffective.Call do
     {next, state} = Enum.reduce(uses, {next, state}, &use_available/2)
     {next, state} = call_given(state, next)
 
-    if next == previous, do: {next, state}, else: close_reach(state, next)
+    # Doing the same again with the same functions and values would not find anything else.
+    if %{next | effects: closure.effects} == closure,
+      do: {next, state},
+      else: close_reach(state, next)
   end
 
   defp called_results(state, callable, returned) do
     cond do
-      :results in callable -> with_named(returned, state)
-      :known_results in callable -> known(state, returned)
+      MapSet.member?(callable, :results) -> with_named(returned, state)
+      MapSet.member?(callable, :known_results) -> known(state, returned)
       true -> MapSet.new()
     end
   end
@@ -1077,8 +1088,9 @@ defmodule Ineffective.Call do
       |> Enum.reject(&is_map_key(closure.called, &1))
       |> Enum.map_reduce(state, fn id, state ->
         {summary, state} = summary(state, {:reach, id})
-        {sets, lasting} = Memo.sets(state.lasting, {:reach, id}, fn -> passed_sets(summary) end)
-        {{id, summary.effects, sets}, %{state | lasting: lasting}}
+        compute = fn -> {passed_sets(summary), parts(summary)} end
+        {{sets, called}, lasting} = Memo.sets(state.lasting, {:reach, id}, compute)
+        {{id, called, sets}, %{state | lasting: lasting}}
       end)
 
     # Most functions pass on the same as others do.
@@ -1094,7 +1106,7 @@ defmodule Ineffective.Call do
 
     {%{
        closure
-       | called: for({id, effects, _} <- summaries, into: closure.called, do: {id, effects}),
+       | called: for({id, called, _} <- summaries, into: closure.called, do: {id, called}),
          returned: MapSet.union(closure.returned, returned),
          given: closure.given |> MapSet.union(returned) |> unite(passed_on),
          calls: unite(closure.calls, calls)
@@ -1104,22 +1116,39 @@ defmodule Ineffective.Call do
   defp unite(set, numbered),
     do: Enum.reduce(numbered, set, fn {_, more}, set -> MapSet.union(set, more) end)
 
+  # What `run_reach/2` needs of the effects of a function. Most functions are called many times.
+  defp parts(%{effects: effects}) do
+    uses =
+      for {{op, head, _}, {args, origin}} <- effects.latent,
+          on_captured? <- [head == Value.param(@captured)],
+          # Modules which are given are left to `call_given/2`.
+          on_captured? or not is_module_call(op),
+          do: {op, on_captured?, args, origin}
+
+    %{
+      effects: %{effects | latent: %{}, raised: %{}},
+      raised: Map.keys(effects.raised),
+      marks: Effects.marks(effects),
+      uses: uses
+    }
+  end
+
   # What a function returns, what it passes on and how modules are called, see `reach_summary/2`.
   defp passed_sets(summary) do
     [returned, passed_on] =
       for index <- 0..1,
           do: summary.value |> Value.project({:elem, index}) |> Value.capabilities()
 
-    {calls, passed_on} = MapSet.split_with(passed_on, &match?({:calls, _}, &1))
+    {calls, passed_on} = split_calls(passed_on)
     [returned, passed_on, calls]
   end
 
   # How the functions called so far use what they captured or are given, with arguments and origin.
   defp uses(closure) do
-    for {id, effects} <- closure.called,
-        {{op, head, _}, {args, origin}} <- effects.latent,
+    for {id, %{uses: [_ | _] = uses}} <- closure.called,
+        {op, on_captured?, args, origin} <- uses,
         # A match would skip this whenever it is false.
-        captured? <- [head == Value.param(@captured) and not created?(closure, id)],
+        captured? <- [on_captured? and not created?(closure, id)],
         captured? or not is_module_call(op),
         # All that is captured is called anyway, unless another function created this one.
         not (captured? and use_of_available(op) == :anything),
@@ -1142,21 +1171,29 @@ defmodule Ineffective.Call do
 
   defp call_given(state, closure) do
     {capabilities, state} = usable(state, closure, _captured? = false)
-    symbols = for symbol when is_symbol(symbol) <- capabilities, into: MapSet.new(), do: symbol
-    modules = for {:module, module} <- capabilities, not data?(state, module), do: module
+
+    symbols =
+      for symbol when is_symbol(symbol) <- MapSet.to_list(capabilities),
+          into: MapSet.new(),
+          do: symbol
+
+    modules =
+      for {:module, module} <- MapSet.to_list(capabilities), not data?(state, module), do: module
+
     unknown? = unknown_kind(capabilities) != nil
     {hook, _value, state} = if unknown?, do: provided(state), else: nothing(state)
 
-    {ids, effects, returned} =
-      for {:calls, call} <- closure.calls, reduce: {[], hook, results(closure, symbols)} do
-        {ids, effects, returned} ->
-          called = given_targets(state, call, modules, capabilities)
+    {ids, effects, returned, state} =
+      for {:calls, call} <- MapSet.to_list(closure.calls),
+          reduce: {[], hook, results(closure, symbols), state} do
+        {ids, effects, returned, state} ->
+          {called, state} = given_targets(state, call, modules, capabilities)
 
           if called == :unknown or length(called) > @max_given do
             {_ids, unknown, anything} = unknown_target(state, call)
-            {ids, Effects.join(effects, unknown), MapSet.union(returned, anything)}
+            {ids, Effects.join(effects, unknown), MapSet.union(returned, anything), state}
           else
-            {called ++ ids, effects, returned}
+            {called ++ ids, effects, returned, state}
           end
       end
 
@@ -1170,31 +1207,37 @@ defmodule Ineffective.Call do
     call_all(state, closure, ids)
   end
 
-  # What is returned by modules of a parameter. If there are many calls, this is a documented limit, as
-  # following all of their results takes too long.
+  # What is returned by modules of a parameter. Telling the results of many calls apart takes too long.
   defp results(closure, symbols) do
-    for {:calls, call} <- closure.calls,
+    for {:calls, call} <- MapSet.to_list(closure.calls),
         {:param, index} <- symbols,
         into: MapSet.new(),
         do: {:returned, index, if(MapSet.size(closure.calls) <= @max_given, do: call, else: :any)}
   end
 
   defp given_targets(state, {:remote, name, arity}, modules, _capabilities) do
-    for module <- modules,
-        callable?(state, {:remote, name}, module, arity),
-        do: {module, name, arity}
+    ask = &callable?(state, {:remote, name}, &1, arity)
+    {callable, lasting} = Memo.answers(state.lasting, {name, arity}, modules, ask)
+
+    {for(module <- modules, Map.fetch!(callable, module), do: {module, name, arity}),
+     %{state | lasting: lasting}}
   end
 
   # A name is only kept next to its module.
-  defp given_targets(_state, {:apply_name, _module}, _modules, _capabilities), do: :unknown
+  defp given_targets(state, {:apply_name, _module}, _modules, _capabilities),
+    do: {:unknown, state}
 
   defp given_targets(state, :apply_mfa, _modules, capabilities) do
-    Enum.uniq(for {:mfa, _, _, _} = named <- capabilities, id <- functions(state, named), do: id)
+    named = for {:mfa, _, _, _} = named <- MapSet.to_list(capabilities), do: named
+    {functions, lasting} = Memo.answers(state.lasting, :functions, named, &functions(state, &1))
+
+    {named |> Enum.flat_map(&Map.fetch!(functions, &1)) |> Enum.uniq(),
+     %{state | lasting: lasting}}
   end
 
   # What a function captured is found in the same value. If it was created by another function, it may
   # also have captured something that one was given.
-  defp created?(closure, id), do: {:fun, id} in closure.given
+  defp created?(closure, id), do: MapSet.member?(closure.given, {:fun, id})
 
   # Runs an operation on anything available.
   defp use_available({{op, captured?, count}, {args, origin}}, {closure, state}) do
@@ -1204,7 +1247,8 @@ defmodule Ineffective.Call do
       given = List.duplicate(Value.opaque(available(closure)), count)
 
       {effects, returned} =
-        for symbol when is_symbol(symbol) <- capabilities, reduce: {effects, returned} do
+        for symbol when is_symbol(symbol) <- MapSet.to_list(capabilities),
+            reduce: {effects, returned} do
           {effects, returned} ->
             head = symbol |> Value.symbol() |> Value.merge_symbols()
             latent = Effects.latent(op, head, given, [{@here, {:latent, op}}])
@@ -1609,12 +1653,19 @@ defmodule Ineffective.Call do
     values = Enum.flat_map(latent, fn {{_, head, _}, {args, _}} -> [head | args] end)
     capabilities = Value.capabilities({:values, values})
 
-    available = MapSet.filter(capabilities, &(match?({:fun, _}, &1) or match?({:param, _}, &1)))
+    capabilities = MapSet.to_list(capabilities)
+
+    available =
+      for {kind, _} = found when kind in [:fun, :param] <- capabilities,
+          into: MapSet.new(),
+          do: found
+
     # Such as the specification of a child returned by its module.
     named =
-      MapSet.filter(capabilities, fn capability ->
-        match?({:mfa, _, _, _}, capability) or match?({:returned, _, {:remote, _, _}}, capability)
-      end)
+      for found <- capabilities,
+          match?({:mfa, _, _, _}, found) or match?({:returned, _, {:remote, _, _}}, found),
+          into: MapSet.new(),
+          do: found
 
     {reached, _value, state} = reach(state, available, MapSet.new())
     {more, _value, state} = reach_known(state, named)
@@ -1757,7 +1808,7 @@ defmodule Ineffective.Call do
       substitute_once(state, {:value, root}, fn state ->
         {capabilities, state} = substitute_capability(root, args, state)
 
-        for capability <- capabilities, reduce: Value.kind(:data) do
+        for capability <- MapSet.to_list(capabilities), reduce: Value.kind(:data) do
           value ->
             returned =
               if is_symbol(capability),
@@ -1798,7 +1849,7 @@ defmodule Ineffective.Call do
 
   defp substitute_alternative(:opaque, capabilities, [_ | _] = args, _recursive, state) do
     substitute_once(state, capabilities, fn state ->
-      {symbols, known} = Enum.split_with(capabilities, &is_symbol/1)
+      {symbols, known} = Enum.split_with(MapSet.to_list(capabilities), &is_symbol/1)
       {named, known} = Enum.split_with(known, &depends?/1)
       {named, state} = substitute_names(named, args, state)
 
@@ -1900,13 +1951,13 @@ defmodule Ineffective.Call do
 
   # The capabilities of what is returned if `op` calls a module found in a value with the given ones.
   defp returned(_state, capabilities, :apply) do
-    for capability <- capabilities, into: MapSet.new([:results]) do
+    for capability <- MapSet.to_list(capabilities), into: MapSet.new([:results]) do
       with {:param, index} <- capability, do: {:returned, index, :apply}
     end
   end
 
   defp returned(_state, capabilities, :any) do
-    for capability <- capabilities, reduce: MapSet.new() do
+    for capability <- MapSet.to_list(capabilities), reduce: MapSet.new() do
       acc ->
         case capability do
           {:param, index} -> MapSet.put(acc, {:returned, index, :any})
@@ -1919,7 +1970,7 @@ defmodule Ineffective.Call do
   defp returned(state, capabilities, op) do
     answers = answers(state, op)
 
-    for capability <- capabilities, reduce: MapSet.new() do
+    for capability <- MapSet.to_list(capabilities), reduce: MapSet.new() do
       acc ->
         case capability do
           {:param, index} -> MapSet.put(acc, {:returned, index, op})

@@ -24,7 +24,7 @@ defmodule Ineffective.MemoTest do
     memo = Memo.put(memo, :unused, 0, MapSet.new())
 
     memo =
-      for i <- 1..5_000, reduce: memo do
+      for i <- 1..20_000, reduce: memo do
         memo ->
           {:ok, 0, _, memo} = Memo.fetch(memo, :used)
           Memo.put(memo, i, i, MapSet.new())
@@ -32,6 +32,6 @@ defmodule Ineffective.MemoTest do
 
     assert {:ok, 0, _, _} = Memo.fetch(memo, :used)
     assert Memo.fetch(memo, :unused) == :error
-    assert map_size(memo.recent) + map_size(memo.old) < 5_000
+    assert map_size(memo.recent) + map_size(memo.old) < 20_000
   end
 end

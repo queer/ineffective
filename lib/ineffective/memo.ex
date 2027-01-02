@@ -9,29 +9,40 @@ defmodule Ineffective.Memo do
   There are two generations of outcomes. Once the recent one is full it replaces the old one, whose
   remaining outcomes are forgotten. Using an old outcome makes it a recent one.
 
-  It also keeps sets which are computed from a summary. Those of many summaries are equal, which
+  It also keeps answers that never change, and sets which are computed from a summary. Those of many summaries are equal, which
   is known without comparing them, as they are numbered.
   """
 
-  @max_recent 1_000
+  @max_recent 4_000
 
-  defstruct recent: %{}, old: %{}, now: 0, changed: %{}, sets: %{}, numbers: %{}
+  defstruct recent: %{}, old: %{}, now: 0, changed: %{}, sets: %{}, numbers: %{}, answers: %{}
 
   @type t :: %__MODULE__{}
 
   @doc "Returns an outcome and the summaries it is based on, unless it is unknown or outdated."
   @spec fetch(t, term) :: {:ok, term, MapSet.t(), t} | :error
   def fetch(memo, key) do
-    with {:ok, {outcome, depends, time}} <- find(memo, key),
-         true <- time == memo.now or Enum.all?(depends, &(Map.get(memo.changed, &1, 0) <= time)) do
-      {:ok, outcome, depends, put(memo, key, outcome, depends)}
-    else
-      _ -> :error
+    %{recent: recent, old: old, now: now} = memo
+
+    case recent do
+      %{^key => {outcome, depends, ^now}} ->
+        {:ok, outcome, depends, memo}
+
+      %{^key => entry} ->
+        renew(memo, key, entry)
+
+      %{} ->
+        case old do
+          %{^key => entry} -> renew(memo, key, entry)
+          %{} -> :error
+        end
     end
   end
 
-  defp find(memo, key) do
-    with :error <- Map.fetch(memo.recent, key), do: Map.fetch(memo.old, key)
+  defp renew(memo, key, {outcome, depends, time}) do
+    if Enum.all?(MapSet.to_list(depends), &(Map.get(memo.changed, &1, 0) <= time)),
+      do: {:ok, outcome, depends, put(memo, key, outcome, depends)},
+      else: :error
   end
 
   @spec put(t, term, term, MapSet.t()) :: t
@@ -56,17 +67,37 @@ defmodule Ineffective.Memo do
     }
   end
 
-  @doc "Returns a tuple of the sets computed from a summary, each as `{number, set}`."
-  @spec sets(t, term, (-> [MapSet.t()])) :: {tuple, t}
+  @doc """
+  Returns a tuple of the sets computed from a summary, each as `{number, set}`, and whatever else was
+  computed with them.
+  """
+  @spec sets(t, term, (-> {[MapSet.t()], term})) :: {{tuple, term}, t}
   def sets(memo, summary, compute) do
     case memo.sets do
       %{^summary => sets} ->
         {sets, memo}
 
       %{} ->
-        {sets, numbers} = Enum.map_reduce(compute.(), memo.numbers, &number/2)
-        sets = List.to_tuple(sets)
+        {sets, other} = compute.()
+        {sets, numbers} = Enum.map_reduce(sets, memo.numbers, &number/2)
+        sets = {List.to_tuple(sets), other}
         {sets, %{memo | sets: Map.put(memo.sets, summary, sets), numbers: numbers}}
+    end
+  end
+
+  @doc "What `fun` says about each element. What it says about `key` has to stay the same."
+  @spec answers(t, term, [element], (element -> answer)) :: {%{element => answer}, t}
+        when element: term, answer: term
+  def answers(memo, key, elements, fun) do
+    known = Map.get(memo.answers, key, %{})
+
+    case for element <- elements, not is_map_key(known, element), do: {element, fun.(element)} do
+      [] ->
+        {known, memo}
+
+      new ->
+        known = Enum.into(new, known)
+        {known, put_in(memo.answers[key], known)}
     end
   end
 

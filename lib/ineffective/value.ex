@@ -71,6 +71,9 @@ defmodule Ineffective.Value do
   `:unknown`. The number of arguments is `:any` if they may not even be a list, and `:separate` if
   the module and the name are not next to each other. More arguments may be added by whoever calls
   it.
+
+  A module next to a name is one as well if both are known, here or by a caller. So are two fields of
+  a map or keywords.
   """
 
   @type t :: map
@@ -352,7 +355,7 @@ defmodule Ineffective.Value do
 
   # A map with this key is assumed to be a struct, so its name is known to be one.
   defp struct_name(capabilities) do
-    if :dynamic in capabilities,
+    if MapSet.member?(capabilities, :dynamic),
       do: capabilities |> MapSet.delete(:dynamic) |> MapSet.put(:struct) |> opaque(),
       else: opaque(capabilities)
   end
@@ -549,12 +552,13 @@ defmodule Ineffective.Value do
         elements
         |> union(binders)
         |> unite(given_by_name(elements))
-        |> unite(given_as_pair(elements))
+        |> unite(given_next_to(elements))
 
       {:list, {:items, items}} ->
         items
         |> union(binders)
         |> unite(given_by_name(items))
+        |> unite(given_next_to(items))
         |> unite(given_as_keywords(items))
 
       {:list, {:many, element, improper}} ->
@@ -610,7 +614,7 @@ defmodule Ineffective.Value do
   # What is returned by calling a module by name. Functions are no modules, and what calling them
   # returns already counts as reachable through them.
   defp returned(capabilities, op) do
-    for capability <- capabilities, reduce: MapSet.new() do
+    for capability <- MapSet.to_list(capabilities), reduce: MapSet.new() do
       acc ->
         case capability do
           {:fun, _} -> acc
@@ -660,10 +664,35 @@ defmodule Ineffective.Value do
   defp skip_same([same, same, same | [same | _] = values]), do: skip_same([same, same | values])
   defp skip_same([_ | values]), do: values
 
-  # The function given as `{module, name}`. Most pairs are other data, so both have to be known
-  # here or by a caller.
-  defp given_as_pair([module, name]), do: combine_atoms(only_module(module), [name])
-  defp given_as_pair(_elements), do: MapSet.new()
+  # The functions given as a module next to a name, such as `{module, name}`, `{module, name, arity}` or
+  # `{module, {name, args}}`. Most modules are next to other data, so both have to be known here or by
+  # a caller. If arguments follow, `given_by_name/1` is more precise.
+  defp given_next_to([module | [name | rest] = values]) do
+    found =
+      case only_module(module) do
+        [] ->
+          MapSet.new()
+
+        modules ->
+          if arguments?(rest), do: MapSet.new(), else: combine_atoms(modules, [first(name)])
+      end
+
+    unite(found, given_next_to(values))
+  end
+
+  defp given_next_to(_values), do: MapSet.new()
+
+  defp arguments?([args | _]), do: count(args) != nil
+  defp arguments?([]), do: false
+
+  defp first(value) when map_size(value) == 1 do
+    case Map.to_list(value) do
+      [{{:tuple, _, _}, [name | _]}] -> name
+      _ -> value
+    end
+  end
+
+  defp first(value), do: value
 
   # The same as a map, such as `%{module: module, function: name}`, or as keywords. Structs have a
   # meaning of their own.
@@ -744,7 +773,7 @@ defmodule Ineffective.Value do
     Enum.reduce_while(module, [], fn alternative, found ->
       found =
         case alternative do
-          {:opaque, capabilities} -> some_modules(capabilities, found)
+          {:opaque, capabilities} -> capabilities |> MapSet.to_list() |> some_modules(found)
           _ -> Enum.uniq(found ++ module_part(alternative))
         end
 
@@ -818,7 +847,7 @@ defmodule Ineffective.Value do
     do: if(marks != [] or alias?(atom), do: [part], else: [])
 
   defp module_part({:opaque, capabilities}),
-    do: Enum.flat_map(capabilities, &module_of_capability/1)
+    do: capabilities |> MapSet.to_list() |> Enum.flat_map(&module_of_capability/1)
 
   defp module_part(alternative), do: unknown_part(alternative)
 
@@ -836,7 +865,7 @@ defmodule Ineffective.Value do
   defp name_part({{:atom, _} = part, _marks}), do: [part]
 
   defp name_part({:opaque, capabilities}) do
-    [:unknown | for({:param, index} <- capabilities, do: {:param, index})]
+    [:unknown | for({:param, index} <- MapSet.to_list(capabilities), do: {:param, index})]
   end
 
   defp name_part(alternative), do: unknown_part(alternative)
@@ -1122,7 +1151,7 @@ defmodule Ineffective.Value do
   defp covered_symbol?(value, root, _path), do: is_map_key(value, {:sym, root, [:deep]})
 
   defp covered_by_opaque?(%{opaque: capabilities}, key, payload, binders) when key != :opaque do
-    (compound?(key) or (result?(key) and :dynamic in capabilities)) and
+    (compound?(key) or (result?(key) and MapSet.member?(capabilities, :dynamic))) and
       subset?(alternative_capabilities({key, payload}, binders), capabilities)
   end
 

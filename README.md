@@ -242,9 +242,11 @@ Messages, state and exceptions separate those who write from those who read:
   only has the effects of talking to a process, such as `:message`.
 - A function can also be given as `{module, name, args}`, or as three values in a row, like supervisors
   and tasks do. It counts like `&Mod.fun/1` if the module and the name can be found. If one of them
-  is not known, it is missed when it is sent or stored, but `:dynamic` when it is given to a function
-  with assumed effects. The same goes for `{module, name}`, and for a map or keywords with both, such as
-  `%{module: Mod, function: :fun}`, if both are known there or by a caller. Other ways are missed.
+  is not known, it is `:dynamic` when it is given to a function with assumed effects. When it is sent or
+  stored, only the code that calls it later is `:dynamic`, as most data like this is no function.
+- The same goes for a module next to a name without arguments, such as `{module, name}`,
+  `{module, name, arity}` or `{module, {name, args}}`, and for a map or keywords with both, such as
+  `%{module: Mod, function: :fun}`. Here, both have to be known there or by a caller.
 - If the structure of a value is too large to keep, all that is known is what can be reached through it.
   A function found there is called with unknown arguments. If it calls a module that is one of them,
   as in `fn module -> module.run() end`, this is `:dynamic` if more than a few could be meant.

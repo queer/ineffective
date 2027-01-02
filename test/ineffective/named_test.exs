@@ -53,6 +53,10 @@ defmodule Ineffective.NamedTest do
     test "count as called without arguments next to them" do
       for named <- [
             "{Provider, :pay}",
+            "{Provider, :pay, 0}",
+            "{Provider, {:pay, []}}",
+            "{:job, Provider, :pay}",
+            "[Provider, :pay]",
             "%{module: Provider, function: :pay}",
             "[module: Provider, function: :pay, args: []]"
           ] do
@@ -66,7 +70,12 @@ defmodule Ineffective.NamedTest do
     end
 
     test "may depend on a caller without arguments next to them" do
-      for named <- ["{m, f}", "%{module: m, function: f}", "[module: m, function: f]"] do
+      for named <- [
+            "{m, f}",
+            "{m, {f, []}}",
+            "%{module: m, function: f}",
+            "[module: m, function: f]"
+          ] do
         step = "def step(m, f), do: send(self(), #{named})"
         assert :pay in infer("def run, do: step(Provider, :pay)\n#{step}"), named
         refute :pay in infer("def run, do: step(Provider, :free)\n#{step}"), named
@@ -114,7 +123,7 @@ defmodule Ineffective.NamedTest do
     end
 
     test "are not confused with other data" do
-      assert infer("def run, do: Repo.tx({Provider, :pay, 1})") == [:net]
+      assert infer("def run, do: Repo.tx({Provider, 1, :pay})") == [:net]
       assert infer("def run, do: Repo.tx({:ok, :pay, [1]})") == [:net]
       assert infer("def run, do: Repo.tx({Provider, :missing, []})") == [:net]
       refute :dynamic in infer("def run, do: Repo.tx({Process.get(:a), Process.get(:b), []})")

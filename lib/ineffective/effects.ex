@@ -80,18 +80,19 @@ defmodule Ineffective.Effects do
   @doc "Joins two sets. Of two origins the shorter one is kept, or else the one with the first site."
   def join(left, right) do
     %{
-      labels: Map.merge(left.labels, right.labels, fn _label, a, b -> shorter(a, b) end),
+      labels: merge(left.labels, right.labels, fn _label, a, b -> shorter(a, b) end),
       latent:
-        Map.merge(left.latent, right.latent, fn _key, {args1, a}, {args2, b} ->
+        merge(left.latent, right.latent, fn _key, {args1, a}, {args2, b} ->
           {Enum.zip_with(args1, args2, &Value.join/2), shorter(a, b)}
         end),
-      raised: join_raised(left.raised, right.raised)
+      raised: merge(left.raised, right.raised, fn _label, a, b -> Value.join(a, b) end)
     }
   end
 
-  defp join_raised(left, right) when left == right or right == %{}, do: left
-  defp join_raised(left, right) when left == %{}, do: right
-  defp join_raised(left, right), do: Map.merge(left, right, fn _, a, b -> Value.join(a, b) end)
+  # Most sets lack some of these.
+  defp merge(left, right, _fun) when map_size(right) == 0, do: left
+  defp merge(left, right, _fun) when map_size(left) == 0, do: right
+  defp merge(left, right, fun), do: Map.merge(left, right, fun)
 
   defp shorter(same, same), do: same
 
